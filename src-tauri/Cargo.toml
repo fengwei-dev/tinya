@@ -1,0 +1,33 @@
+[package]
+name = "tinya"
+version = "0.1.0"
+description = "Local-first multi-provider LLM workbench"
+authors = ["tinya"]
+edition = "2021"
+
+[lib]
+name = "tinya_lib"
+crate-type = ["staticlib", "cdylib", "rlib"]
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tauri = { version = "2", features = ["macos-private-api", "tray-icon"] }
+tauri-plugin-global-shortcut = "2"
+tauri-plugin-clipboard-manager = "2"
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "time", "sync"] }
+uuid = { version = "1", features = ["v4"] }
+chrono = { version = "0.4", features = ["serde"] }
+futures-util = "0.3"
+reqwest = { version = "0.12", features = ["json", "stream"] }
+rmcp = { version = "1.5", features = ["client", "transport-child-process", "transport-streamable-http-client-reqwest"] }
+rig-core = "0.35"
+http = "1"
+rusqlite = "0.32"
+
+[target.'cfg(target_os = "macos")'.dependencies]
+cocoa = "0.26"
+objc = "0.2"
