@@ -2,26 +2,40 @@ import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import type {
   AppRunEvent,
+  AgentDefinition,
   ChatRun,
   Conversation,
+  ConversationSnapshot,
+  DocumentActivity,
+  DocumentCollection,
+  LibraryDocument,
   McpProfile,
   McpServerConfig,
   Message,
+  OptionConfirmationEvent,
   ProviderConfig,
   ProviderConfigPayload,
   TaskList,
   ToolCall,
+  SubagentRun,
 } from "./types";
 
 export const commands = {
   listProviders: () => invoke<ProviderConfig[]>("provider_list_configs"),
   saveProvider: (payload: ProviderConfigPayload) => invoke<ProviderConfig>("provider_save_config", { payload }),
   validateProvider: (providerId: string) => invoke<string>("provider_validate_config", { providerId }),
+  listAgents: () => invoke<AgentDefinition[]>("agent_list"),
+  saveAgent: (payload: AgentDefinition) => invoke<AgentDefinition>("agent_save", { payload }),
+  deleteAgent: (agentId: string) => invoke<void>("agent_delete", { agentId }),
   listConversations: () => invoke<Conversation[]>("conversation_list"),
   createConversation: (payload: Partial<Conversation>) => invoke<Conversation>("conversation_create", { payload }),
   updateConversation: (payload: Partial<Conversation> & { id: string }) =>
     invoke<Conversation>("conversation_update", { payload }),
   deleteConversation: (conversationId: string) => invoke<void>("conversation_delete", { conversationId }),
+  rollbackConversation: (conversationId: string, messageId: string) =>
+    invoke<ConversationSnapshot>("conversation_rollback", { conversationId, messageId }),
+  branchConversation: (conversationId: string, messageId: string) =>
+    invoke<ConversationSnapshot>("conversation_branch", { conversationId, messageId }),
   showMainWindow: (conversationId?: string) =>
     invoke<void>("app_show_main_window", {
       payload: conversationId ? { conversationId } : null,
@@ -30,11 +44,33 @@ export const commands = {
   listMessages: (conversationId: string) => invoke<Message[]>("message_list", { conversationId }),
   listRuns: (conversationId: string) => invoke<ChatRun[]>("conversation_runs", { conversationId }),
   listToolCalls: (conversationId: string) => invoke<ToolCall[]>("tool_call_list", { conversationId }),
+  listSubagentRuns: (conversationId: string) => invoke<SubagentRun[]>("subagent_run_list", { conversationId }),
+  listOptionConfirmations: (conversationId: string) =>
+    invoke<OptionConfirmationEvent[]>("option_confirmation_list", { conversationId }),
   getTaskList: (conversationId: string) => invoke<TaskList | null>("task_list_get", { conversationId }),
-  startRun: (payload: { conversationId: string; content: string }) =>
+  listDocumentCollections: () => invoke<DocumentCollection[]>("document_collection_list"),
+  saveDocumentCollection: (payload: { id?: string; name: string; description?: string }) =>
+    invoke<DocumentCollection>("document_collection_save", { payload }),
+  listDocuments: (collectionId: string) => invoke<LibraryDocument[]>("document_list", { collectionId }),
+  getDocument: (documentId: string) => invoke<LibraryDocument | null>("document_get", { documentId }),
+  saveDocument: (payload: {
+    id?: string;
+    collectionId: string;
+    title: string;
+    content: string;
+    summary?: string;
+  }) => invoke<LibraryDocument>("document_save", { payload }),
+  importDocument: (payload: { collectionId: string; path: string; title?: string; summary?: string }) =>
+    invoke<LibraryDocument>("document_import", { payload }),
+  deleteDocument: (documentId: string) => invoke<void>("document_delete", { documentId }),
+  listDocumentActivities: (conversationId: string) =>
+    invoke<DocumentActivity[]>("document_activity_list", { conversationId }),
+  retryMessage: (conversationId: string, messageId: string) =>
+    invoke<{ run: ChatRun; userMessage: Message; assistantMessage: Message }>("message_retry", { conversationId, messageId }),
+  startRun: (payload: { conversationId: string; content: string; agentId?: string }) =>
     invoke<{ run: ChatRun; userMessage: Message; assistantMessage: Message }>("chat_run_start", { payload }),
   cancelRun: (runId: string) => invoke<void>("chat_run_cancel", { runId }),
-  startChat: (payload: { conversationId: string; content: string }) =>
+  startChat: (payload: { conversationId: string; content: string; agentId?: string }) =>
     invoke<{ streamId: string; run: ChatRun; userMessage: Message; assistantMessage: Message }>("chat_stream_start", { payload }),
   cancelChat: (streamId: string) => invoke<void>("chat_stream_cancel", { streamId }),
   listMcpServers: () => invoke<McpServerConfig[]>("mcp_server_list"),
@@ -48,6 +84,12 @@ export const commands = {
     invoke<unknown>("mcp_prompt_get", { serverId, name, args }),
   respondMcpToolApproval: (approvalId: string, approved: boolean) =>
     invoke<void>("mcp_tool_approval_respond", { payload: { approvalId, approved } }),
+  respondOptionConfirmation: (payload: {
+    confirmationId: string;
+    selectedOptionId?: string;
+    customValue?: string;
+    cancelled: boolean;
+  }) => invoke<void>("option_confirmation_respond", { payload }),
   listMcpProfiles: () => invoke<McpProfile[]>("mcp_profile_list"),
   saveMcpProfile: (payload: McpProfile) => invoke<McpProfile>("mcp_profile_save", { payload }),
 };

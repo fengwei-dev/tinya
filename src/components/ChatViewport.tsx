@@ -87,7 +87,7 @@ export function ChatViewport({
         {hasItems ? (
           <div className="flex min-h-full flex-col gap-3">
             {itemIds.map((id) => (
-              <div key={id} className="flex shrink-0 flex-col gap-3">
+              <div key={id} className="flex shrink-0 flex-col gap-3 empty:hidden">
                 {renderItem(id)}
               </div>
             ))}

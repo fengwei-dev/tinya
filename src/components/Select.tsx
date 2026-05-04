@@ -10,7 +10,7 @@ export interface SelectOption {
 
 export function Select({
   value,
-  placeholder = "Select...",
+  placeholder = "请选择...",
   options,
   onValueChange,
   className,

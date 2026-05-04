@@ -95,6 +95,9 @@ select {
 .assistant-markdown {
   color: inherit;
   font: inherit;
+  min-width: 0;
+  max-width: 100%;
+  overflow-wrap: anywhere;
 }
 
 .assistant-markdown.x-markdown {
@@ -124,6 +127,7 @@ select {
 
 .assistant-markdown pre {
   overflow-x: auto;
+  max-width: 100%;
   border: 1px solid hsl(var(--border) / 0.55);
   border-radius: 0.9rem;
   background: hsl(var(--background) / 0.65);
@@ -140,6 +144,13 @@ select {
 .assistant-markdown pre code {
   background: transparent;
   padding: 0;
+}
+
+.assistant-markdown table {
+  display: block;
+  max-width: 100%;
+  overflow-x: auto;
+  border-collapse: collapse;
 }
 
 .assistant-markdown a {

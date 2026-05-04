@@ -3,7 +3,9 @@ export type MessageRole = "system" | "user" | "assistant" | "tool" | "internal";
 export type MessageStatus = "pending" | "streaming" | "done" | "error" | "cancelled";
 export type RunStatus = "running" | "waitingApproval" | "done" | "error" | "cancelled";
 export type ToolCallStatus = "running" | "waitingApproval" | "done" | "error" | "cancelled";
+export type SubagentRunStatus = "queued" | "running" | "done" | "error" | "cancelled";
 export type TaskItemStatus = "todo" | "doing" | "done" | "cancelled";
+export type AgentToolAccess = "none" | "readOnly" | "all";
 
 export interface ProviderConfig {
   id: string;
@@ -61,6 +63,8 @@ export interface Message {
   modelId: string;
   tokenUsage?: number;
   error?: string;
+  turnBoundary?: boolean;
+  toolIntro?: boolean;
 }
 
 export interface ChatRun {
@@ -92,6 +96,27 @@ export interface ToolCall {
   updatedAt: string;
 }
 
+export interface SubagentRun {
+  id: string;
+  batchId: string;
+  parentRunId: string;
+  conversationId: string;
+  messageId: string;
+  name: string;
+  kind?: "planner" | "reviewer" | "researcher" | "worker" | "agent";
+  rolePrompt: string;
+  task: string;
+  contextSummary?: string;
+  toolAccess: AgentToolAccess;
+  status: SubagentRunStatus;
+  dependsOn: string[];
+  result?: string;
+  error?: string;
+  createdAt: string;
+  startedAt?: string;
+  finishedAt?: string;
+}
+
 export interface TaskItem {
   id: string;
   taskListId: string;
@@ -106,12 +131,50 @@ export interface TaskItem {
 export interface TaskList {
   id: string;
   conversationId: string;
+  messageId?: string;
   title?: string;
   status: "active";
   lastRunId: string;
   createdAt: string;
   updatedAt: string;
   items: TaskItem[];
+}
+
+export interface DocumentCollection {
+  id: string;
+  name: string;
+  description?: string;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface LibraryDocument {
+  id: string;
+  collectionId: string;
+  title: string;
+  content: string;
+  summary?: string;
+  sourceType: string;
+  sourcePath?: string;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface DocumentActivity {
+  id: string;
+  runId?: string;
+  conversationId?: string;
+  messageId?: string;
+  action: "create_collection" | "create_document" | "update_document" | "delete_document" | string;
+  status: "running" | "done" | "error" | "cancelled" | string;
+  collectionId?: string;
+  collectionName?: string;
+  documentId?: string;
+  documentTitle?: string;
+  detail?: string;
+  error?: string;
+  createdAt: string;
+  updatedAt: string;
 }
 
 export interface McpServerConfig {
@@ -135,6 +198,19 @@ export interface McpProfile {
   id: string;
   name: string;
   serverIds: string[];
+}
+
+export interface AgentDefinition {
+  id: string;
+  slug: string;
+  name: string;
+  description?: string;
+  prompt: string;
+  toolAccess: AgentToolAccess;
+  builtIn: boolean;
+  enabled: boolean;
+  createdAt: string;
+  updatedAt: string;
 }
 
 export interface McpToolSummary {
@@ -175,6 +251,31 @@ export interface McpToolApprovalEvent {
   reason: string;
 }
 
+export interface OptionConfirmationChoice {
+  id: string;
+  label: string;
+  description?: string;
+}
+
+export interface OptionConfirmationEvent {
+  confirmationId: string;
+  runId: string;
+  conversationId: string;
+  messageId: string;
+  source: "main" | "subagent";
+  subagentRunId?: string;
+  subagentName?: string;
+  question: string;
+  options: OptionConfirmationChoice[];
+  allowCustom: boolean;
+  createdAt: string;
+  selectedOptionId?: string;
+  label?: string;
+  customValue?: string;
+  cancelled?: boolean;
+  resolvedAt?: string;
+}
+
 export interface AppRunEvent {
   eventType:
     | "message.created"
@@ -186,9 +287,16 @@ export interface AppRunEvent {
     | "tool.started"
     | "tool.updated"
     | "tool.finished"
+    | "subagent.created"
+    | "subagent.started"
+    | "subagent.finished"
+    | "subagent.error"
+    | "subagent.cancelled"
     | "tasklist.updated"
     | "approval.requested"
-    | "approval.resolved";
+    | "approval.resolved"
+    | "option_confirmation.requested"
+    | "option_confirmation.resolved";
   conversationId: string;
   runId: string;
   messageId?: string;
@@ -198,5 +306,17 @@ export interface AppRunEvent {
   run?: ChatRun;
   toolCall?: ToolCall;
   taskList?: TaskList;
+  subagentRun?: SubagentRun;
+  documentActivity?: DocumentActivity;
   approval?: McpToolApprovalEvent;
+  optionConfirmation?: OptionConfirmationEvent;
+}
+
+export interface ConversationSnapshot {
+  conversation: Conversation;
+  messages: Message[];
+  runs: ChatRun[];
+  toolCalls: ToolCall[];
+  taskList?: TaskList;
+  subagentRuns: SubagentRun[];
 }

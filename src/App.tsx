@@ -1,5 +1,7 @@
 import { memo, type MouseEvent, useEffect, useMemo, useRef, useState } from "react";
 import * as Dialog from "@radix-ui/react-dialog";
+import * as Tooltip from "@radix-ui/react-tooltip";
+import { XMarkdown } from "@ant-design/x-markdown";
 import { emit } from "@tauri-apps/api/event";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import {
@@ -21,29 +23,49 @@ import {
   Sun,
   Trash2,
   Cloud,
+  Folder,
   FileText,
   ListTodo,
   Wrench,
   X,
 } from "lucide-react";
 import { useMutation, useQuery } from "@tanstack/react-query";
+import { StickToBottom } from "use-stick-to-bottom";
 import { useShallow } from "zustand/react/shallow";
 import { Button } from "./components/Button";
+import { AgentMentionMenu } from "./components/AgentMentionMenu";
 import { ChatViewport } from "./components/ChatViewport";
+import { MessageActions } from "./components/MessageActions";
 import { MessageBubble } from "./components/MessageBubble";
 import { Select } from "./components/Select";
 import { cn } from "./lib/cn";
+import {
+  applyAgentMention,
+  filterAgentMentionOptions,
+  getAgentMentionQuery,
+  removeActiveAgentMention,
+  resolveMentionedAgent,
+  stripFirstAgentMention,
+} from "./lib/agentMentions";
 import { commands, subscribeAppUiEvents, subscribeMcpEvents } from "./lib/tauri";
 import { subscribeBufferedRunEvents } from "./lib/runEventBuffer";
 import { useAppStore } from "./lib/store";
 import type {
+  AgentDefinition,
+  AgentToolAccess,
   Conversation,
+  ConversationSnapshot,
+  DocumentActivity,
+  DocumentCollection,
+  LibraryDocument,
   McpServerConfig,
   McpToolApprovalEvent,
   Message,
+  OptionConfirmationEvent,
   ProviderConfig,
   ProviderConfigPayload,
   ProviderType,
+  SubagentRun,
   TaskList,
   ToolCall,
 } from "./lib/types";
@@ -69,6 +91,37 @@ function sortQuickConversations(items: Conversation[]) {
   return [...items].sort((left, right) => Date.parse(right.createdAt) - Date.parse(left.createdAt));
 }
 
+const EMPTY_MESSAGE_IDS: string[] = [];
+const EMPTY_TOOL_CALLS: ToolCall[] = [];
+const EMPTY_SUBAGENT_RUNS: SubagentRun[] = [];
+const EMPTY_DOCUMENT_ACTIVITIES: DocumentActivity[] = [];
+const EMPTY_OPTION_CONFIRMATIONS: OptionConfirmationEvent[] = [];
+const MESSAGE_CARD_WIDTH_CLASS = "w-full max-w-[min(86%,42rem)]";
+const NEW_CHAT_DRAFT_ID = "__new_chat__";
+const BUILTIN_TOOL_ITEMS = [
+  {
+    key: "update_task_list",
+    label: "update_task_list",
+    detail: "创建或替换当前会话的任务清单，仅用于助手自己的多步骤执行工作。",
+  },
+  {
+    key: "delegate_subagents",
+    label: "delegate_subagents",
+    detail: "启动一个或多个临时子智能体，用隔离上下文并行或依赖式完成复杂任务。",
+  },
+  {
+    key: "confirm_options",
+    label: "confirm_options",
+    detail: "向用户展示选项确认，等待选择预设选项或输入自定义答案后继续执行。",
+  },
+  {
+    key: "document_library",
+    label: "document_library",
+    detail: "检索、读取、创建、更新和删除本地文档库中的文档合集与文档。",
+  },
+];
+const BUILTIN_TOOL_TOOLTIP = "由应用运行时提供，不属于外部 MCP 服务器。";
+
 function AnimatedTitle({ value, className }: { value: string; className?: string }) {
   return (
     <span key={value} className={cn("block animate-title-fade truncate leading-inherit", className)}>
@@ -81,23 +134,34 @@ export function App() {
   const theme = useAppStore((state) => state.theme);
   const conversations = useAppStore((state) => state.conversations);
   const providers = useAppStore((state) => state.providers);
+  const agents = useAppStore((state) => state.agents);
   const mcpServers = useAppStore((state) => state.mcpServers);
   const activeConversationId = useAppStore((state) => state.activeConversationId);
   const activeRunIdByConversationId = useAppStore((state) => state.activeRunIdByConversationId);
   const runsById = useAppStore((state) => state.runsById);
   const pendingCancellationByRunId = useAppStore((state) => state.pendingCancellationByRunId);
   const approvalsByConversationId = useAppStore((state) => state.approvalsByConversationId);
+  const optionConfirmationsByConversationId = useAppStore((state) => state.optionConfirmationsByConversationId);
   const setTheme = useAppStore((state) => state.setTheme);
   const hydrate = useAppStore((state) => state.hydrate);
   const setActiveConversation = useAppStore((state) => state.setActiveConversation);
+  const setConversationDraft = useAppStore((state) => state.setConversationDraft);
+  const clearConversationDraft = useAppStore((state) => state.clearConversationDraft);
+  const setConversationDraftModel = useAppStore((state) => state.setConversationDraftModel);
+  const clearConversationDraftModel = useAppStore((state) => state.clearConversationDraftModel);
   const setMessages = useAppStore((state) => state.setMessages);
   const upsertMessages = useAppStore((state) => state.upsertMessages);
   const setRuns = useAppStore((state) => state.setRuns);
   const setToolCalls = useAppStore((state) => state.setToolCalls);
+  const setSubagentRuns = useAppStore((state) => state.setSubagentRuns);
+  const setDocumentActivities = useAppStore((state) => state.setDocumentActivities);
+  const setOptionConfirmations = useAppStore((state) => state.setOptionConfirmations);
   const setTaskList = useAppStore((state) => state.setTaskList);
   const upsertConversation = useAppStore((state) => state.upsertConversation);
   const removeConversation = useAppStore((state) => state.removeConversation);
   const upsertProvider = useAppStore((state) => state.upsertProvider);
+  const upsertAgent = useAppStore((state) => state.upsertAgent);
+  const removeAgent = useAppStore((state) => state.removeAgent);
   const upsertMcpServer = useAppStore((state) => state.upsertMcpServer);
   const removeMcpServer = useAppStore((state) => state.removeMcpServer);
   const upsertRun = useAppStore((state) => state.upsertRun);
@@ -105,13 +169,18 @@ export function App() {
   const resolveRunCancellation = useAppStore((state) => state.resolveRunCancellation);
   const appendDeltaBatch = useAppStore((state) => state.appendDeltaBatch);
   const applyRunEvent = useAppStore((state) => state.applyRunEvent);
-  const [draft, setDraft] = useState("");
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [isComposingNewChat, setIsComposingNewChat] = useState(false);
   const [renamingConversationId, setRenamingConversationId] = useState<string | undefined>();
   const [renameDraft, setRenameDraft] = useState("");
-  const [newChatModelValue, setNewChatModelValue] = useState("");
+  const [agentMentionIndex, setAgentMentionIndex] = useState(0);
+  const [agentMentionMenuOpen, setAgentMentionMenuOpen] = useState(false);
+  const [activeDraftAgentId, setActiveDraftAgentId] = useState<string | undefined>();
   const [forceScrollKey, setForceScrollKey] = useState(0);
+  const [rightPanelView, setRightPanelView] = useState<"tasks" | "subagents" | "documents">("tasks");
+  const [mainView, setMainView] = useState<"chat" | "documents">("chat");
+  const inputRef = useRef<HTMLTextAreaElement | null>(null);
+  const agentMentionContainerRef = useRef<HTMLDivElement | null>(null);
   const [taskListSidebarOpen, setTaskListSidebarOpen] = useState(
     typeof window === "undefined"
       ? true
@@ -121,13 +190,15 @@ export function App() {
   const bootstrap = useQuery({
     queryKey: ["bootstrap"],
     queryFn: async () => {
-      const [providersData, conversationsData, serversData] = await Promise.all([
+      const [providersData, conversationsData, serversData, agentsData] = await Promise.all([
         commands.listProviders(),
         commands.listConversations(),
         commands.listMcpServers(),
+        commands.listAgents(),
       ]);
       return {
         providers: providersData,
+        agents: agentsData,
         conversations: conversationsData,
         mcpServers: serversData,
         mcpProfiles: [],
@@ -207,9 +278,15 @@ export function App() {
   const activeConversation = isComposingNewChat
     ? undefined
     : conversations.find((item) => item.id === activeConversationId);
+  const draftConversationId = activeConversation?.id ?? NEW_CHAT_DRAFT_ID;
+  const draft = useAppStore((state) => state.draftsByConversationId[draftConversationId] ?? "");
+  const setDraft = (value: string | ((current: string) => string), conversationId = draftConversationId) => {
+    const current = useAppStore.getState().draftsByConversationId[conversationId] ?? "";
+    setConversationDraft(conversationId, typeof value === "function" ? value(current) : value);
+  };
   const activeMessageIds = useAppStore(
     useShallow((state) =>
-      activeConversation?.id ? (state.messageIdsByConversationId[activeConversation.id] ?? []) : [],
+      activeConversation?.id ? (state.messageIdsByConversationId[activeConversation.id] ?? EMPTY_MESSAGE_IDS) : EMPTY_MESSAGE_IDS,
     ),
   );
   const hasLoadedActiveMessages = useAppStore((state) =>
@@ -223,12 +300,32 @@ export function App() {
   const activeTaskListAnchorId = useAppStore((state) =>
     activeConversation?.id && activeTaskList
       ? getTaskListAnchorMessageId(
-          state.messageIdsByConversationId[activeConversation.id] ?? [],
+          state.messageIdsByConversationId[activeConversation.id] ?? EMPTY_MESSAGE_IDS,
           state.messagesById,
           activeTaskList,
         )
       : undefined,
   );
+  const activeSubagentRuns = useAppStore(
+    useShallow((state) =>
+      activeConversation?.id ? (state.subagentRunsByConversationId[activeConversation.id] ?? EMPTY_SUBAGENT_RUNS) : EMPTY_SUBAGENT_RUNS,
+    ),
+  );
+  const activeDocumentActivities = useAppStore(
+    useShallow((state) =>
+      activeConversation?.id
+        ? (state.documentActivitiesByConversationId[activeConversation.id] ?? EMPTY_DOCUMENT_ACTIVITIES)
+        : EMPTY_DOCUMENT_ACTIVITIES,
+    ),
+  );
+  const activeOptionConfirmations = activeConversation?.id
+    ? (optionConfirmationsByConversationId[activeConversation.id] ?? EMPTY_OPTION_CONFIRMATIONS)
+    : EMPTY_OPTION_CONFIRMATIONS;
+  const activeOptionConfirmation = activeConversation?.id
+    ? activeOptionConfirmations[0]
+    : undefined;
+  const activeApproval = activeConversation?.id ? approvalsByConversationId[activeConversation.id]?.[0] : undefined;
+  const isDocumentLibraryView = mainView === "documents";
 
   useEffect(() => {
     if (!activeConversationId) return;
@@ -237,13 +334,117 @@ export function App() {
     }
     void commands.listRuns(activeConversationId).then((items) => setRuns(activeConversationId, items));
     void commands.listToolCalls(activeConversationId).then((items) => setToolCalls(activeConversationId, items));
+    void commands.listSubagentRuns(activeConversationId).then((items) => setSubagentRuns(activeConversationId, items));
+    void commands.listDocumentActivities(activeConversationId).then((items) =>
+      setDocumentActivities(activeConversationId, items),
+    );
+    void commands.listOptionConfirmations(activeConversationId).then((items) =>
+      setOptionConfirmations(activeConversationId, items),
+    );
     void commands.getTaskList(activeConversationId).then((taskList) => setTaskList(activeConversationId, taskList ?? undefined));
-  }, [activeConversationId, hasLoadedActiveMessages, setMessages, setRuns, setTaskList, setToolCalls]);
+  }, [
+    activeConversationId,
+    hasLoadedActiveMessages,
+    setMessages,
+    setOptionConfirmations,
+    setDocumentActivities,
+    setRuns,
+    setSubagentRuns,
+    setTaskList,
+    setToolCalls,
+  ]);
 
   const updateConversation = useMutation({
     mutationFn: (payload: Partial<Conversation> & { id: string }) => commands.updateConversation(payload),
     onSuccess: (conversation) => upsertConversation(conversation),
   });
+
+  const selectedDraftAgent = useMemo(
+    () => agents.find((agent) => agent.id === activeDraftAgentId && agent.enabled) ?? resolveMentionedAgent(draft, agents),
+    [activeDraftAgentId, agents, draft],
+  );
+  const agentMentionOptions = useMemo(() => filterAgentMentionOptions(draft, agents), [agents, draft]);
+  const visibleAgentMentionOptions = agentMentionMenuOpen ? agentMentionOptions : [];
+  useEffect(() => {
+    setAgentMentionIndex(0);
+  }, [draft]);
+  useEffect(() => {
+    const handlePointerDown = (event: PointerEvent) => {
+      if (!agentMentionContainerRef.current?.contains(event.target as Node)) {
+        setAgentMentionMenuOpen(false);
+      }
+    };
+    document.addEventListener("pointerdown", handlePointerDown);
+    return () => document.removeEventListener("pointerdown", handlePointerDown);
+  }, []);
+  const handleSelectDraftAgent = (agent: AgentDefinition) => {
+    setDraft((value) => removeActiveAgentMention(applyAgentMention(value, agent), agent));
+    setActiveDraftAgentId(agent.id);
+    setAgentMentionIndex(0);
+    setAgentMentionMenuOpen(false);
+    inputRef.current?.focus();
+  };
+  const handleClearDraftAgent = () => {
+    if (!selectedDraftAgent) return;
+    setDraft((value) => removeActiveAgentMention(value, selectedDraftAgent));
+    setActiveDraftAgentId(undefined);
+  };
+  const applyConversationSnapshot = (snapshot: ConversationSnapshot, activate = false) => {
+    upsertConversation(snapshot.conversation);
+    setMessages(snapshot.conversation.id, snapshot.messages);
+    setRuns(snapshot.conversation.id, snapshot.runs);
+    setToolCalls(snapshot.conversation.id, snapshot.toolCalls);
+    setTaskList(snapshot.conversation.id, snapshot.taskList);
+    setSubagentRuns(snapshot.conversation.id, snapshot.subagentRuns);
+    void commands.listDocumentActivities(snapshot.conversation.id).then((items) =>
+      setDocumentActivities(snapshot.conversation.id, items),
+    );
+    if (activate) {
+      setActiveConversation(snapshot.conversation.id);
+      setIsComposingNewChat(false);
+    }
+  };
+  const refreshConversationSnapshot = async (conversationId: string) => {
+    const [messages, runs, toolCalls, taskList, subagentRuns, documentActivities, optionConfirmations] = await Promise.all([
+      commands.listMessages(conversationId),
+      commands.listRuns(conversationId),
+      commands.listToolCalls(conversationId),
+      commands.getTaskList(conversationId),
+      commands.listSubagentRuns(conversationId),
+      commands.listDocumentActivities(conversationId),
+      commands.listOptionConfirmations(conversationId),
+    ]);
+    setMessages(conversationId, messages);
+    setRuns(conversationId, runs);
+    setToolCalls(conversationId, toolCalls);
+    setTaskList(conversationId, taskList ?? undefined);
+    setSubagentRuns(conversationId, subagentRuns);
+    setDocumentActivities(conversationId, documentActivities);
+    setOptionConfirmations(conversationId, optionConfirmations);
+  };
+  const handleRetryMessage = async (message: Message) => {
+    const result = await commands.retryMessage(message.conversationId, message.id);
+    upsertRun(result.run);
+    upsertMessages([result.userMessage, result.assistantMessage]);
+    await refreshConversationSnapshot(message.conversationId);
+    setForceScrollKey((value) => value + 1);
+  };
+  const handleRollbackMessage = async (message: Message) => {
+    const snapshot = await commands.rollbackConversation(message.conversationId, message.id);
+    applyConversationSnapshot(snapshot);
+    if (message.role === "user") {
+      setDraft(message.content, snapshot.conversation.id);
+      requestAnimationFrame(() => inputRef.current?.focus());
+    }
+  };
+  const handleBranchMessage = async (message: Message) => {
+    const snapshot = await commands.branchConversation(message.conversationId, message.id);
+    applyConversationSnapshot(snapshot, true);
+    if (message.role === "user") {
+      setDraft(message.content, snapshot.conversation.id);
+      requestAnimationFrame(() => inputRef.current?.focus());
+    }
+  };
 
   const startChat = useMutation({
     mutationFn: async (content: string) => {
@@ -260,13 +461,26 @@ export function App() {
         setMessages(conversation.id, []);
         setIsComposingNewChat(false);
         conversationId = conversation.id;
+      } else if (activeConversation?.quickPanelMcpEnabled) {
+        const conversation = await commands.updateConversation({
+          id: conversationId,
+          quickPanelMcpEnabled: false,
+        });
+        upsertConversation(conversation);
       }
-      return commands.startRun({ conversationId, content });
+      return commands.startRun({
+        conversationId,
+        content: stripFirstAgentMention(content, agents),
+        agentId: selectedDraftAgent?.id,
+      });
     },
     onSuccess: ({ run, userMessage, assistantMessage }) => {
       upsertRun(run);
       upsertMessages([userMessage, assistantMessage]);
-      setDraft("");
+      clearConversationDraft(userMessage.conversationId);
+      clearConversationDraft(NEW_CHAT_DRAFT_ID);
+      clearConversationDraftModel(NEW_CHAT_DRAFT_ID);
+      setActiveDraftAgentId(undefined);
       setForceScrollKey((value) => value + 1);
     },
   });
@@ -296,6 +510,7 @@ export function App() {
     [enabledProviders],
   );
   const defaultModelValue = modelOptions[0]?.value ?? "";
+  const newChatModelValue = useAppStore((state) => state.draftModelByConversationId[NEW_CHAT_DRAFT_ID] ?? "");
   const activeModelValue = activeConversation
     ? `${activeConversation.providerId}:${activeConversation.modelId}`
     : undefined;
@@ -309,8 +524,7 @@ export function App() {
   const currentRun = currentRunId ? runsById[currentRunId] : undefined;
   const isCurrentStreaming = currentRun?.status === "running" || currentRun?.status === "waitingApproval";
   const isCurrentStopping = currentRunId ? !!pendingCancellationByRunId[currentRunId] : false;
-  const canSend = draft.trim().length > 0 && !isCurrentStreaming && selectedModelId.length > 0;
-  const isQuickConversation = activeConversation?.quickPanelMcpEnabled !== undefined;
+  const canSend = stripFirstAgentMention(draft, agents).trim().length > 0 && !isCurrentStreaming && selectedModelId.length > 0;
   const handleModelChange = (value: string) => {
     const option = modelOptions.find((item) => item.value === value);
     if (!option) return;
@@ -324,23 +538,18 @@ export function App() {
         providerId: nextProvider.id,
       });
     } else {
-      setNewChatModelValue(value);
+      setConversationDraftModel(NEW_CHAT_DRAFT_ID, value);
     }
   };
   useEffect(() => {
     if (activeConversation || newChatModelValue || !defaultModelValue) return;
-    setNewChatModelValue(defaultModelValue);
-  }, [activeConversation, defaultModelValue, newChatModelValue]);
-  const headerTitle = isComposingNewChat ? "新对话" : activeConversation?.title ?? "No conversation";
-  const handleToggleQuickConversationMcp = () => {
-    if (!activeConversation || activeConversation.quickPanelMcpEnabled === undefined) return;
-    updateConversation.mutate({
-      id: activeConversation.id,
-      quickPanelMcpEnabled: !activeConversation.quickPanelMcpEnabled,
-    });
-  };
+    setConversationDraftModel(NEW_CHAT_DRAFT_ID, defaultModelValue);
+  }, [activeConversation, defaultModelValue, newChatModelValue, setConversationDraftModel]);
+  const headerTitle = isComposingNewChat ? "新对话" : activeConversation?.title ?? "暂无会话";
+  const pageTitle = isDocumentLibraryView ? "文档库" : headerTitle;
 
   const handleSelectConversation = (conversationId: string) => {
+    setMainView("chat");
     setIsComposingNewChat(false);
     setActiveConversation(conversationId);
   };
@@ -366,6 +575,7 @@ export function App() {
   const renderConversationItems = (items: Conversation[], sectionKey: string) =>
     items.map((conversation, index) => {
       const approvals = approvalsByConversationId[conversation.id] ?? [];
+      const confirmations = optionConfirmationsByConversationId[conversation.id] ?? [];
       return (
         <div
           key={conversation.id}
@@ -374,7 +584,7 @@ export function App() {
           title={conversation.title}
           className={cn(
             "group relative mb-1 w-full cursor-pointer rounded-lg border border-transparent px-3 py-2 text-left transition animate-rise-in",
-            !isComposingNewChat && activeConversationId === conversation.id
+            mainView === "chat" && !isComposingNewChat && activeConversationId === conversation.id
               ? "border-accent/35 bg-accent/[0.14] shadow-sm dark:bg-accent/[0.24]"
               : "hover:bg-muted",
           )}
@@ -391,7 +601,7 @@ export function App() {
             <div className="min-w-0 flex-1 truncate pl-1 text-sm font-medium leading-5">
               <AnimatedTitle value={conversation.title} />
             </div>
-            {approvals.length > 0 && (
+            {(approvals.length > 0 || confirmations.length > 0) && (
               <button
                 type="button"
                 className="rounded-full bg-accent/15 px-2 py-0.5 text-[10px] font-medium text-accent"
@@ -400,7 +610,7 @@ export function App() {
                   handleSelectConversation(conversation.id);
                 }}
               >
-                审批
+                待确认
               </button>
             )}
             <div className="relative ml-auto flex h-5 w-10 shrink-0 items-center justify-end text-xs text-muted-foreground">
@@ -410,7 +620,7 @@ export function App() {
                   type="button"
                   className="flex h-5 w-5 items-center justify-center transition hover:text-foreground"
                   onClick={(event) => handleStartRenameConversation(event, conversation)}
-                  aria-label={`Rename ${sectionKey} conversation`}
+                  aria-label={`重命名${sectionKey === "quick" ? "快捷" : ""}会话`}
                   title="重命名"
                 >
                   <Pencil className="size-3.5" />
@@ -422,7 +632,7 @@ export function App() {
                     event.stopPropagation();
                     void commands.deleteConversation(conversation.id).then(() => removeConversation(conversation.id));
                   }}
-                  aria-label={`Delete ${sectionKey} conversation`}
+                  aria-label={`删除${sectionKey === "quick" ? "快捷" : ""}会话`}
                   title="删除"
                 >
                   <Trash2 className="size-3.5" />
@@ -445,55 +655,75 @@ export function App() {
         <aside className="flex min-h-0 flex-col border-r bg-panel/70 max-md:hidden">
           <div className="h-12 shrink-0" onMouseDown={beginWindowDrag} />
           <div className="flex-1 overflow-y-auto p-2 pt-0">
-            <button
-              className={cn(
-                "group mb-3 w-full rounded-lg border border-transparent px-3 py-2 text-left transition",
-                isComposingNewChat
-                  ? "border-accent/35 bg-accent/[0.14] shadow-sm dark:bg-accent/[0.24]"
-                  : "hover:bg-muted",
-              )}
-              onClick={() => {
-                setIsComposingNewChat(true);
-                setDraft("");
-                setNewChatModelValue(defaultModelValue);
-              }}
-            >
-              <div className="flex items-center justify-between gap-3">
-                <div className="flex min-w-0 items-center gap-2 truncate text-sm font-medium">
-                  <MessageSquarePlus className="size-4" />
-                  新对话
+            <div className="mb-4 space-y-1">
+              <button
+                className={cn(
+                  "group w-full rounded-lg border border-transparent px-3 py-2 text-left transition",
+                  mainView === "chat" && isComposingNewChat
+                    ? "border-accent/35 bg-accent/[0.14] shadow-sm dark:bg-accent/[0.24]"
+                    : "hover:bg-muted",
+                )}
+                onClick={() => {
+                  setMainView("chat");
+                  setIsComposingNewChat(true);
+                }}
+              >
+                <div className="flex items-center justify-between gap-3">
+                  <div className="flex min-w-0 items-center gap-2 truncate text-sm font-medium">
+                    <MessageSquarePlus className="size-4" />
+                    新对话
+                  </div>
                 </div>
-              </div>
-            </button>
-            {standardConversations.length > 0 && (
-              <>
-                <div className="mb-2 px-3 text-[11px] font-semibold uppercase tracking-[0.16em] text-muted-foreground">
-                  会话
+              </button>
+              <button
+                className={cn(
+                  "group w-full rounded-lg border border-transparent px-3 py-2 text-left transition",
+                  mainView === "documents"
+                    ? "border-accent/35 bg-accent/[0.14] shadow-sm dark:bg-accent/[0.24]"
+                    : "hover:bg-muted",
+                )}
+                onClick={() => {
+                  setMainView("documents");
+                  setIsComposingNewChat(false);
+                }}
+              >
+                <div className="flex items-center justify-between gap-3">
+                  <div className="flex min-w-0 items-center gap-2 truncate text-sm font-medium">
+                    <FileText className="size-4" />
+                    文档库
+                  </div>
                 </div>
-                {renderConversationItems(standardConversations, "regular")}
-              </>
+              </button>
+            </div>
+            <div className="mb-2 px-3 text-[11px] font-semibold uppercase tracking-[0.16em] text-muted-foreground">
+              会话
+            </div>
+            {standardConversations.length > 0 ? (
+              renderConversationItems(standardConversations, "regular")
+            ) : (
+              <div className="rounded-lg px-3 py-2 text-sm text-muted-foreground">暂无会话</div>
             )}
-            {quickConversations.length > 0 && (
-              <>
-                <div className="mb-2 mt-3 px-3 text-[11px] font-semibold uppercase tracking-[0.16em] text-muted-foreground">
-                  快捷会话
-                </div>
-                {renderConversationItems(quickConversations, "quick")}
-              </>
+            <div className="mb-2 mt-3 px-3 text-[11px] font-semibold uppercase tracking-[0.16em] text-muted-foreground">
+              快捷会话
+            </div>
+            {quickConversations.length > 0 ? (
+              renderConversationItems(quickConversations, "quick")
+            ) : (
+              <div className="rounded-lg px-3 py-2 text-sm text-muted-foreground">暂无快捷会话</div>
             )}
           </div>
           <div className="border-t p-3">
             <div className="flex items-center gap-2">
               <Button className="min-w-0 flex-1 justify-start" variant="ghost" onClick={() => setSettingsOpen(true)}>
                 <Settings2 className="size-4" />
-                Settings
+                设置
               </Button>
               <Button
                 className="size-8 shrink-0 rounded-xl"
                 size="icon"
                 variant="ghost"
                 onClick={() => setTheme(theme === "dark" ? "light" : "dark")}
-                aria-label="Toggle theme"
+                aria-label="切换主题"
               >
                 {theme === "dark" ? <Sun className="size-4" /> : <Moon className="size-4" />}
               </Button>
@@ -501,14 +731,14 @@ export function App() {
           </div>
         </aside>
 
-        <div className="flex min-h-0 flex-1">
-        <section className="flex min-h-0 flex-1 flex-col">
+        <div className="flex min-h-0 min-w-0 flex-1 overflow-hidden">
+        <section className="flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden">
           <header className="flex h-12 items-center justify-between border-b bg-transparent px-5">
             <div className="min-w-0 flex-1">
               <div className="flex items-center gap-2">
                 <Sparkles className="size-4 text-accent" />
                 <h1 className="min-w-0 truncate text-base font-semibold">
-                  <AnimatedTitle value={headerTitle} />
+                  <AnimatedTitle value={pageTitle} />
                 </h1>
               </div>
             </div>
@@ -517,13 +747,12 @@ export function App() {
                 className="hidden max-md:inline-flex"
                 size="sm"
                 onClick={() => {
+                  setMainView("chat");
                   setIsComposingNewChat(true);
-                  setDraft("");
-                  setNewChatModelValue(defaultModelValue);
                 }}
               >
                 <Plus className="size-4" />
-                New
+                新建
               </Button>
               <Button className="size-8 rounded-xl md:hidden" size="icon" variant="ghost" onClick={() => setSettingsOpen(true)}>
                 <Settings2 className="size-4" />
@@ -531,109 +760,176 @@ export function App() {
             </div>
           </header>
 
-          <ChatViewport
-            conversationId={activeConversation?.id}
-            itemIds={activeMessageIds}
-            empty={<EmptyState onStart={(value) => setDraft(value)} />}
-            forceScrollKey={forceScrollKey}
-            renderItem={(messageId) => (
-              <MainMessageBlock
-                key={messageId}
-                messageId={messageId}
-                taskListAnchorId={activeTaskListAnchorId}
-              />
-            )}
-          />
-
-          <div className="border-t bg-transparent p-4">
-            <div className="w-full">
-              <div className="rounded-xl border bg-panel-strong/90 p-2 shadow-sm transition focus-within:shadow-glow">
-                <textarea
-                  value={draft}
-                  onChange={(event) => setDraft(event.target.value)}
-                  onKeyDown={(event) => {
-                    if (event.key === "Enter" && !event.shiftKey && !event.nativeEvent.isComposing && canSend) {
-                      event.preventDefault();
-                      startChat.mutate(draft.trim());
-                    }
-                  }}
-                  rows={3}
-                  placeholder="Ask, plan, refactor, compare models..."
-                  className="max-h-40 w-full resize-none bg-transparent px-2 py-2 text-sm outline-none placeholder:text-muted-foreground"
+          {isDocumentLibraryView ? (
+            <div className="min-h-0 flex-1 overflow-y-auto p-4">
+              <DocumentLibrarySettings embedded />
+            </div>
+          ) : (
+          <>
+            <ChatViewport
+              conversationId={activeConversation?.id}
+              itemIds={activeMessageIds}
+              empty={<EmptyState onStart={(value) => setDraft(value)} />}
+              forceScrollKey={forceScrollKey}
+              renderItem={(messageId) => (
+                <MainMessageBlock
+                  key={messageId}
+                  messageId={messageId}
+                  messageIds={activeMessageIds}
+                  taskListAnchorId={activeTaskListAnchorId}
+                  optionConfirmations={activeOptionConfirmations}
+                  actionsDisabled={isCurrentStreaming}
+                  onRetry={handleRetryMessage}
+                  onRollback={handleRollbackMessage}
+                  onBranch={handleBranchMessage}
                 />
-                <div className="flex items-center justify-end gap-3 px-1 pb-1">
-                  <div className="flex min-w-0 shrink-0 items-center gap-2">
-                    {isQuickConversation && (
-                      <button
-                        type="button"
-                        onClick={handleToggleQuickConversationMcp}
-                        className={cn(
-                          "inline-flex h-8 items-center gap-1.5 rounded-full border px-3 text-[11px] font-semibold transition",
-                          activeConversation.quickPanelMcpEnabled
-                            ? "border-accent/40 bg-accent/14 text-accent"
-                            : "border-border/65 bg-panel-strong text-muted-foreground hover:text-foreground",
-                        )}
-                        title={activeConversation.quickPanelMcpEnabled ? "MCP 已开启" : "MCP 已关闭"}
-                      >
-                        <span
-                          className={cn(
-                            "size-1.5 rounded-full",
-                            activeConversation.quickPanelMcpEnabled ? "bg-accent" : "bg-muted-foreground/55",
-                          )}
-                        />
-                        {activeConversation.quickPanelMcpEnabled ? "MCP On" : "MCP Off"}
-                      </button>
-                    )}
-                    <Select
-                      className="h-8 w-[260px] max-w-[42vw] bg-background/70 text-xs"
-                      value={selectedModelValue}
-                      onValueChange={handleModelChange}
-                      options={modelOptions.map((option) => ({
-                        label: option.label,
-                        value: option.value,
-                        group: option.group,
-                      }))}
+              )}
+            />
+
+            <div className="shrink-0 border-t bg-transparent p-4">
+            <div className="min-w-0 w-full">
+              <div ref={agentMentionContainerRef} className="relative rounded-xl border bg-panel-strong/90 p-2 shadow-sm transition focus-within:shadow-glow">
+                {activeApproval ? (
+                  <ToolApprovalConfirmationBar
+                    approval={activeApproval}
+                    onRespond={(approved) => commands.respondMcpToolApproval(activeApproval.approvalId, approved)}
+                  />
+                ) : activeOptionConfirmation ? (
+                  <OptionConfirmationBar
+                    confirmation={activeOptionConfirmation}
+                    onRespond={(payload) => commands.respondOptionConfirmation(payload)}
+                  />
+                ) : (
+                  <>
+                    <AgentMentionMenu
+                      agents={visibleAgentMentionOptions}
+                      activeIndex={agentMentionIndex}
+                      onSelect={handleSelectDraftAgent}
                     />
-                    {isCurrentStreaming && currentRunId ? (
-                      <Button
-                        size="sm"
-                        variant="danger"
-                        disabled={isCurrentStopping}
-                        onClick={() => handleStopChat(currentRunId)}
-                      >
-                        <CircleStop className="size-4" />
-                        {isCurrentStopping ? "Stopping..." : "Stop"}
-                      </Button>
-                    ) : (
-                      <Button size="sm" variant="primary" disabled={!canSend} onClick={() => startChat.mutate(draft.trim())}>
-                        <Send className="size-4" />
-                        Send
-                      </Button>
-                    )}
-                  </div>
-                </div>
+                    <textarea
+                      ref={inputRef}
+                      value={draft}
+                      onFocus={() => setAgentMentionMenuOpen(getAgentMentionQuery(draft) !== undefined)}
+                      onChange={(event) => {
+                        setDraft(event.target.value);
+                        setAgentMentionMenuOpen(getAgentMentionQuery(event.target.value) !== undefined);
+                      }}
+                      onKeyDown={(event) => {
+                        if (visibleAgentMentionOptions.length > 0) {
+                          if (event.key === "ArrowDown") {
+                            event.preventDefault();
+                            setAgentMentionIndex((index) => (index + 1) % visibleAgentMentionOptions.length);
+                            return;
+                          }
+                          if (event.key === "ArrowUp") {
+                            event.preventDefault();
+                            setAgentMentionIndex((index) => (index - 1 + visibleAgentMentionOptions.length) % visibleAgentMentionOptions.length);
+                            return;
+                          }
+                          if (event.key === "Enter" || event.key === "Tab") {
+                            event.preventDefault();
+                            handleSelectDraftAgent(visibleAgentMentionOptions[agentMentionIndex] ?? visibleAgentMentionOptions[0]);
+                            return;
+                          }
+                          if (event.key === "Escape") {
+                            event.preventDefault();
+                            setAgentMentionMenuOpen(false);
+                            setDraft((value) => value.replace(/(^|\s)@[a-zA-Z0-9_-]*$/, "$1"));
+                            return;
+                          }
+                        }
+                        if (event.key === "Enter" && !event.shiftKey && !event.nativeEvent.isComposing && canSend) {
+                          event.preventDefault();
+                          startChat.mutate(draft.trim());
+                        }
+                      }}
+                      rows={3}
+                      placeholder="输入问题、计划、重构或模型对比..."
+                      className="max-h-40 w-full resize-none bg-transparent px-2 py-2 text-sm outline-none placeholder:text-muted-foreground"
+                    />
+                    <div className="flex min-w-0 items-center justify-between gap-3 px-1 pb-1" onMouseDown={(event) => event.preventDefault()}>
+                      <div className="min-w-0">
+                        {selectedDraftAgent && (
+                          <span className="inline-flex h-8 max-w-[260px] items-center gap-1.5 rounded-full border border-accent/35 bg-accent/10 pl-3 pr-1.5 text-[11px] font-medium text-accent">
+                            <span className="truncate">@{selectedDraftAgent.slug}</span>
+                            <span className="truncate text-accent/70">{selectedDraftAgent.name}</span>
+                            <button
+                              type="button"
+                              className="grid size-5 shrink-0 place-items-center rounded-full text-accent/70 transition hover:bg-accent/15 hover:text-accent"
+                              onClick={handleClearDraftAgent}
+                              onMouseDown={(event) => event.preventDefault()}
+                              aria-label="清除当前智能体"
+                              title="清除当前智能体"
+                            >
+                              <X className="size-3" />
+                            </button>
+                          </span>
+                        )}
+                      </div>
+                      <div className="flex min-w-0 shrink-0 items-center gap-2">
+                        <Select
+                          className="h-8 w-[260px] max-w-[42vw] bg-background/70 text-xs"
+                          value={selectedModelValue}
+                          onValueChange={handleModelChange}
+                          options={modelOptions.map((option) => ({
+                            label: option.label,
+                            value: option.value,
+                            group: option.group,
+                          }))}
+                        />
+                        {isCurrentStreaming && currentRunId ? (
+                          <Button
+                            size="sm"
+                            variant="danger"
+                            disabled={isCurrentStopping}
+                            onClick={() => handleStopChat(currentRunId)}
+                          >
+                            <CircleStop className="size-4" />
+                            {isCurrentStopping ? "正在停止..." : "停止"}
+                          </Button>
+                        ) : (
+                          <Button size="sm" variant="primary" disabled={!canSend} onClick={() => startChat.mutate(draft.trim())}>
+                            <Send className="size-4" />
+                            发送
+                          </Button>
+                        )}
+                      </div>
+                    </div>
+                  </>
+                )}
               </div>
             </div>
           </div>
+          </>
+          )}
         </section>
-        <div className="hidden lg:flex">
+        {!isDocumentLibraryView && (
+        <div className="hidden min-w-0 shrink-0 lg:flex">
           <aside
             className={cn(
               "overflow-hidden border-l bg-transparent transition-[width,opacity] duration-200",
               taskListSidebarOpen ? "w-[280px] opacity-100" : "w-0 opacity-0",
             )}
           >
-            <div className="flex h-full w-[280px] flex-col">
+            <div className="flex h-full w-[280px] min-w-0 flex-col">
               <div className="flex h-12 items-center border-b px-4">
-                <div className="text-sm font-semibold">Task List</div>
+                <div className="text-sm font-semibold">
+                  {rightPanelView === "tasks" ? "任务清单" : rightPanelView === "subagents" ? "子智能体" : "文档"}
+                </div>
               </div>
               <div className="min-h-0 flex-1 overflow-y-auto px-4 py-4">
-                {activeTaskList ? (
-                  <TaskListPanel taskList={activeTaskList} />
+                {rightPanelView === "tasks" ? (
+                  activeTaskList ? (
+                    <TaskListPanel taskList={activeTaskList} />
+                  ) : (
+                    <div className="rounded-xl border border-dashed border-border/60 bg-muted/20 px-4 py-4 text-sm text-muted-foreground">
+                      当前会话还没有任务清单。
+                    </div>
+                  )
+                ) : rightPanelView === "subagents" ? (
+                  <SubagentPanel runs={activeSubagentRuns} />
                 ) : (
-                  <div className="rounded-xl border border-dashed border-border/60 bg-muted/20 px-4 py-4 text-sm text-muted-foreground">
-                    当前会话还没有任务清单。
-                  </div>
+                  <DocumentActivityPanel activities={activeDocumentActivities} />
                 )}
               </div>
             </div>
@@ -643,31 +939,78 @@ export function App() {
               type="button"
               className={cn(
                 "relative flex size-8 items-center justify-center rounded-xl border transition",
-                taskListSidebarOpen
+                taskListSidebarOpen && rightPanelView === "tasks"
                   ? "border-accent/30 bg-accent/12 text-accent shadow-sm"
                   : "border-transparent text-muted-foreground hover:bg-muted/60 hover:text-foreground",
               )}
-              onClick={() => setTaskListSidebarOpen((value) => !value)}
-              aria-label={taskListSidebarOpen ? "折叠 Task List" : "展开 Task List"}
-              title={taskListSidebarOpen ? "折叠 Task List" : "展开 Task List"}
+              onClick={() => {
+                setRightPanelView("tasks");
+                setTaskListSidebarOpen((value) => (rightPanelView === "tasks" ? !value : true));
+              }}
+              aria-label={taskListSidebarOpen ? "折叠任务清单" : "展开任务清单"}
+              title={taskListSidebarOpen ? "折叠任务清单" : "展开任务清单"}
             >
               <ListTodo className="size-4" />
               {activeTaskList && (
                 <span className="absolute right-1 top-1 size-1.5 rounded-full bg-accent" />
               )}
             </button>
+            <button
+              type="button"
+              className={cn(
+                "relative mt-2 flex size-8 items-center justify-center rounded-xl border transition",
+                taskListSidebarOpen && rightPanelView === "subagents"
+                  ? "border-accent/30 bg-accent/12 text-accent shadow-sm"
+                  : "border-transparent text-muted-foreground hover:bg-muted/60 hover:text-foreground",
+              )}
+              onClick={() => {
+                setRightPanelView("subagents");
+                setTaskListSidebarOpen((value) => (rightPanelView === "subagents" ? !value : true));
+              }}
+              aria-label={taskListSidebarOpen ? "折叠子智能体" : "展开子智能体"}
+              title={taskListSidebarOpen ? "折叠子智能体" : "展开子智能体"}
+            >
+              <Bot className="size-4" />
+              {activeSubagentRuns.some((run) => run.status === "queued" || run.status === "running") && (
+                <span className="absolute right-1 top-1 size-1.5 rounded-full bg-accent" />
+              )}
+            </button>
+            <button
+              type="button"
+              className={cn(
+                "relative mt-2 flex size-8 items-center justify-center rounded-xl border transition",
+                taskListSidebarOpen && rightPanelView === "documents"
+                  ? "border-accent/30 bg-accent/12 text-accent shadow-sm"
+                  : "border-transparent text-muted-foreground hover:bg-muted/60 hover:text-foreground",
+              )}
+              onClick={() => {
+                setRightPanelView("documents");
+                setTaskListSidebarOpen((value) => (rightPanelView === "documents" ? !value : true));
+              }}
+              aria-label={taskListSidebarOpen ? "折叠文档面板" : "展开文档面板"}
+              title={taskListSidebarOpen ? "折叠文档面板" : "展开文档面板"}
+            >
+              <FileText className="size-4" />
+              {activeDocumentActivities.length > 0 && (
+                <span className="absolute right-1 top-1 size-1.5 rounded-full bg-accent" />
+              )}
+            </button>
           </aside>
         </div>
+        )}
         </div>
 
       </div>
       <SettingsDialog open={settingsOpen} onOpenChange={setSettingsOpen}>
         <Inspector
           providers={providers}
+          agents={agents}
           servers={mcpServers}
           onProviderSaved={(provider) => {
             upsertProvider(provider);
           }}
+          onAgentSaved={(agent) => upsertAgent(agent)}
+          onAgentDeleted={(agentId) => removeAgent(agentId)}
           onMcpServerSaved={(server) => upsertMcpServer(server)}
           onMcpServerDeleted={(serverId) => removeMcpServer(serverId)}
         />
@@ -715,14 +1058,6 @@ export function App() {
           </Dialog.Content>
         </Dialog.Portal>
       </Dialog.Root>
-      <ToolApprovalDialog
-        approval={activeConversation?.id ? approvalsByConversationId[activeConversation.id]?.[0] : undefined}
-        onRespond={async (approved) => {
-          const approval = activeConversation?.id ? approvalsByConversationId[activeConversation.id]?.[0] : undefined;
-          if (!approval) return;
-          await commands.respondMcpToolApproval(approval.approvalId, approved);
-        }}
-      />
     </main>
   );
 }
@@ -734,13 +1069,12 @@ function EmptyState({ onStart }: { onStart: (value: string) => void }) {
         <div className="mx-auto mb-5 grid size-14 place-items-center rounded-xl bg-accent text-accent-foreground shadow-glow">
           <BrainCircuit className="size-7" />
         </div>
-        <h2 className="font-display text-4xl font-semibold tracking-tight">A quieter cockpit for noisy work.</h2>
+        <h2 className="font-display text-4xl font-semibold tracking-tight">把复杂工作安静地理清。</h2>
         <p className="mx-auto mt-3 max-w-xl text-sm leading-6 text-muted-foreground">
-          Start with a prompt, bind a provider per conversation, and keep model parameters close without turning the
-          workspace into a settings maze.
+          从一句提示开始，为每个会话绑定模型供应商，并把常用参数留在触手可及的位置。
         </p>
         <div className="mt-6 flex justify-center gap-2">
-          {["Summarize my current plan", "Compare GPT, Claude, Gemini", "Plan an MCP server"].map((item) => (
+          {["总结我的当前计划", "对比 GPT、Claude、Gemini", "规划一个 MCP 服务器"].map((item) => (
             <Button key={item} variant="quiet" size="sm" onClick={() => onStart(item)}>
               {item}
             </Button>
@@ -753,17 +1087,46 @@ function EmptyState({ onStart }: { onStart: (value: string) => void }) {
 
 const MainMessageBlock = memo(function MainMessageBlock({
   messageId,
+  messageIds,
   taskListAnchorId,
+  optionConfirmations,
+  actionsDisabled,
+  onRetry,
+  onRollback,
+  onBranch,
 }: {
   messageId: string;
+  messageIds: string[];
   taskListAnchorId?: string;
+  optionConfirmations: OptionConfirmationEvent[];
+  actionsDisabled?: boolean;
+  onRetry: (message: Message) => void | Promise<void>;
+  onRollback: (message: Message) => void | Promise<void>;
+  onBranch: (message: Message) => void | Promise<void>;
 }) {
-  const message = useAppStore((state) => state.messagesById[messageId]);
+  const messageData = useAppStore(
+    useShallow((state) => {
+      const message = state.messagesById[messageId];
+      if (!message) return undefined;
+      return {
+        message,
+        messagesById: state.messagesById,
+        runsById: state.runsById,
+        toolCallsByRunId: state.toolCallsByRunId,
+        subagentRuns: state.subagentRunsByConversationId[message.conversationId] ?? EMPTY_SUBAGENT_RUNS,
+        documentActivities: state.documentActivitiesByConversationId[message.conversationId] ?? EMPTY_DOCUMENT_ACTIVITIES,
+        taskList: withTaskItems(state.taskListByConversationId[message.conversationId]),
+        optionResults: state.optionConfirmationResultsByMessageId[message.id] ?? EMPTY_OPTION_CONFIRMATIONS,
+        subagentOptionResultsByRunId: state.optionConfirmationResultsByMessageId,
+      };
+    }),
+  );
+  const message = messageData?.message;
   const calls = useAppStore(
     useShallow((state) =>
       message?.runId
-        ? (state.toolCallsByRunId[message.runId] ?? []).filter((toolCall) => toolCall.messageId === message.id)
-        : [],
+        ? (state.toolCallsByRunId[message.runId] ?? EMPTY_TOOL_CALLS).filter((toolCall) => toolCall.messageId === message.id)
+        : EMPTY_TOOL_CALLS,
     ),
   );
   const taskList = useAppStore((state) =>
@@ -771,26 +1134,297 @@ const MainMessageBlock = memo(function MainMessageBlock({
       ? withTaskItems(state.taskListByConversationId[message.conversationId])
       : undefined,
   );
+  const subagents = useAppStore(
+    useShallow((state) =>
+      message
+        ? (state.subagentRunsByConversationId[message.conversationId] ?? EMPTY_SUBAGENT_RUNS).filter(
+            (run) => run.messageId === message.id,
+          )
+        : EMPTY_SUBAGENT_RUNS,
+    ),
+  );
+  const documentActivities = useAppStore(
+    useShallow((state) =>
+      message
+        ? (state.documentActivitiesByConversationId[message.conversationId] ?? EMPTY_DOCUMENT_ACTIVITIES).filter(
+            (activity) => activity.messageId === message.id,
+          )
+        : EMPTY_DOCUMENT_ACTIVITIES,
+    ),
+  );
 
-  if (!message) return null;
+  if (!message || !messageData) return null;
+
+  const hasCards = message.role === "assistant" && (
+    calls.length > 0 ||
+    subagents.length > 0 ||
+    documentActivities.length > 0 ||
+    Boolean(taskList)
+  );
+  const isAssistantTurnBoundary =
+    message.role === "assistant" && (hasCards || Boolean(message.turnBoundary) || Boolean(message.toolIntro));
+  const shouldHideToolIntro = message.role === "assistant" && Boolean(message.toolIntro) && message.status !== "error";
+  const messageIndex = messageIds.indexOf(messageId);
+  const nextMessage = messageIndex >= 0 ? messageData.messagesById[messageIds[messageIndex + 1]] : undefined;
+  if (
+    message.role === "assistant" &&
+    !isAssistantTurnBoundary
+    && nextMessage?.role === "assistant"
+    && nextMessage.runId === message.runId
+  ) {
+    return null;
+  }
+  const mergedContent = mergeAdjacentAssistantContent(
+    message,
+    messageIndex,
+    messageIds,
+    messageData.messagesById,
+    messageData.toolCallsByRunId,
+    messageData.subagentRuns,
+    messageData.documentActivities,
+    taskListAnchorId,
+    messageData.taskList,
+  );
+  const run = message.runId ? messageData.runsById[message.runId] : undefined;
+  const mainOptionResults = messageData.optionResults.filter((result) => result.source !== "subagent");
+  const canShowActions = canShowMessageActions(message, messageIndex, messageIds, messageData.messagesById, run?.status);
+  const showThinkingIndicator = shouldShowThinkingIndicator(
+    message,
+    messageIndex,
+    messageIds,
+    messageData.messagesById,
+    run?.status,
+  );
+  const waitingForUser = Boolean(message.runId && optionConfirmations.some((item) => item.runId === message.runId));
 
   return (
     <>
-      <MessageBubble message={message} />
-      {message.role === "assistant" && calls.length > 0 && <ToolCallGroup calls={calls} />}
-      {taskList && <TaskListCard taskList={taskList} />}
+      {!shouldHideToolIntro && <MessageBubble message={message} content={mergedContent} />}
+      {!shouldHideToolIntro && canShowActions && (
+        <MessageActions
+          message={message}
+          content={mergedContent}
+          actions={["copy", "retry", "rollback", "branch"]}
+          disabled={actionsDisabled}
+          onRetry={onRetry}
+          onRollback={onRollback}
+          onBranch={onBranch}
+        />
+      )}
+      {message.role === "assistant" && calls.length > 0 && <ToolCallGroup calls={calls} className={MESSAGE_CARD_WIDTH_CLASS} />}
+      {message.role === "assistant" && documentActivities.length > 0 && (
+        <DocumentActivityGroup activities={documentActivities} className={MESSAGE_CARD_WIDTH_CLASS} />
+      )}
+      {message.role === "assistant" && mainOptionResults.length > 0 && (
+        <OptionConfirmationResultGroup results={mainOptionResults} className={MESSAGE_CARD_WIDTH_CLASS} />
+      )}
+      {message.role === "assistant" && subagents.length > 0 && (
+        <SubagentRunGroup
+          runs={subagents}
+          optionResultsByMessageId={messageData.subagentOptionResultsByRunId}
+          className={MESSAGE_CARD_WIDTH_CLASS}
+        />
+      )}
+      {taskList && <TaskListCard taskList={taskList} className={MESSAGE_CARD_WIDTH_CLASS} />}
+      {showThinkingIndicator && <ThinkingIndicator waitingForUser={waitingForUser} />}
     </>
   );
 });
 
-function ToolCallGroup({ calls }: { calls: ToolCall[] }) {
+function assistantMessageHasCards(
+  message: Message,
+  toolCallsByRunId: Record<string, ToolCall[]>,
+  subagentRuns: SubagentRun[],
+  documentActivities: DocumentActivity[],
+  taskListAnchorId: string | undefined,
+  taskList: TaskList | undefined,
+) {
+  if (message.role !== "assistant") return false;
+  const calls = message.runId ? (toolCallsByRunId[message.runId] ?? []).filter((toolCall) => toolCall.messageId === message.id) : [];
+  const subagents = subagentRuns.filter((run) => run.messageId === message.id);
+  const activities = documentActivities.filter((activity) => activity.messageId === message.id);
+  return (
+    calls.length > 0 ||
+    subagents.length > 0 ||
+    activities.length > 0 ||
+    (taskListAnchorId === message.id && Boolean(taskList)) ||
+    Boolean(message.turnBoundary) ||
+    Boolean(message.toolIntro)
+  );
+}
+
+function mergeAdjacentAssistantContent(
+  message: Message,
+  messageIndex: number,
+  messageIds: string[],
+  messagesById: Record<string, Message>,
+  toolCallsByRunId: Record<string, ToolCall[]>,
+  subagentRuns: SubagentRun[],
+  documentActivities: DocumentActivity[],
+  taskListAnchorId: string | undefined,
+  taskList: TaskList | undefined,
+) {
+  if (message.role !== "assistant") return undefined;
+  const parts: string[] = [];
+  for (let index = messageIndex - 1; index >= 0; index -= 1) {
+    const previous = messagesById[messageIds[index]];
+    if (!previous || previous.role !== "assistant" || previous.runId !== message.runId) break;
+    if (assistantMessageHasCards(previous, toolCallsByRunId, subagentRuns, documentActivities, taskListAnchorId, taskList)) break;
+    if (previous.toolIntro) break;
+    parts.unshift(previous.content);
+  }
+  if (parts.length === 0) return undefined;
+  parts.push(message.content);
+  const normalizedParts = parts.map((part) => part.trim()).filter(Boolean);
+  return normalizedParts.length > 0 ? normalizedParts.join("\n\n") : undefined;
+}
+
+function canShowMessageActions(
+  message: Message,
+  messageIndex: number,
+  messageIds: string[],
+  messagesById: Record<string, Message>,
+  runStatus?: string,
+) {
+  if (message.role === "system" || message.role === "internal") return false;
+  if (message.role !== "assistant") return true;
+  if (!message.runId) return true;
+  if (runStatus === "running" || runStatus === "waitingApproval") return false;
+  for (let index = messageIndex + 1; index < messageIds.length; index += 1) {
+    const next = messagesById[messageIds[index]];
+    if (!next || next.runId !== message.runId) continue;
+    if (next.role === "assistant") return false;
+  }
+  return true;
+}
+
+function shouldShowThinkingIndicator(
+  message: Message,
+  messageIndex: number,
+  messageIds: string[],
+  messagesById: Record<string, Message>,
+  runStatus?: string,
+) {
+  if (message.role !== "assistant" || !message.runId) return false;
+  if (runStatus !== "running") return false;
+  if (message.status !== "done" && !(message.status === "streaming" && message.content.trim().length > 0)) return false;
+  for (let index = messageIndex + 1; index < messageIds.length; index += 1) {
+    const next = messagesById[messageIds[index]];
+    if (!next || next.runId !== message.runId) continue;
+    if (next.role === "assistant") return false;
+  }
+  return true;
+}
+
+function ThinkingIndicator({ waitingForUser }: { waitingForUser: boolean }) {
+  return (
+    <div className={cn("flex", MESSAGE_CARD_WIDTH_CLASS)}>
+      <div className="inline-flex items-center gap-2 rounded-full border border-border/40 bg-muted/20 px-3 py-1 text-[11px] text-muted-foreground/75 animate-rise-in">
+        <span>{waitingForUser ? "等待用户操作" : "思考中"}</span>
+        <span className="flex h-2 items-center gap-1 leading-none" aria-hidden="true">
+          <span className="size-1 animate-caret rounded-full bg-muted-foreground/45 [animation-delay:-0.2s]" />
+          <span className="size-1 animate-caret rounded-full bg-muted-foreground/45 [animation-delay:-0.1s]" />
+          <span className="size-1 animate-caret rounded-full bg-muted-foreground/45" />
+        </span>
+      </div>
+    </div>
+  );
+}
+
+function OptionConfirmationResultGroup({
+  results,
+  className,
+}: {
+  results: OptionConfirmationEvent[];
+  className?: string;
+}) {
+  return (
+    <div className={cn("space-y-1.5", className)}>
+      {results.map((result) => {
+        const answer = result.cancelled ? "已取消" : (result.customValue || result.label || "已确认");
+        return (
+          <div
+            key={result.confirmationId}
+            className="flex items-center gap-2 rounded-lg border border-accent/15 bg-accent/[0.06] px-3 py-2 text-xs text-muted-foreground"
+          >
+            <CheckCircle2 className="size-3.5 shrink-0 text-accent/80" />
+            <span className="shrink-0 text-muted-foreground/80">确认结果</span>
+            {result.source === "subagent" && (
+              <span className="rounded-full bg-muted/45 px-2 py-0.5 text-[11px]">
+                {result.subagentName ?? "子智能体"}
+              </span>
+            )}
+            <span className="min-w-0 truncate font-medium text-foreground/80">{answer}</span>
+          </div>
+        );
+      })}
+    </div>
+  );
+}
+
+function documentActivityActionLabel(action: string) {
+  switch (action) {
+    case "list_collections":
+      return "查看合集";
+    case "search_documents":
+      return "检索文档";
+    case "read_document":
+      return "读取文档";
+    case "create_collection":
+      return "创建合集";
+    case "create_document":
+      return "创建文档";
+    case "update_document":
+      return "更新文档";
+    case "delete_document":
+      return "删除文档";
+    default:
+      return action;
+  }
+}
+
+function DocumentActivityGroup({ activities, className }: { activities: DocumentActivity[]; className?: string }) {
+  return (
+    <div className={cn("space-y-1.5 animate-rise-in", className)}>
+      {activities.map((activity) => (
+        <div
+          key={activity.id}
+          className="flex items-center gap-2 rounded-lg border border-accent/15 bg-accent/[0.05] px-3 py-2 text-xs"
+        >
+          <FileText className="size-3.5 shrink-0 text-accent" />
+          <span className="shrink-0 text-muted-foreground">{documentActivityActionLabel(activity.action)}</span>
+          <span className="min-w-0 flex-1 truncate font-medium">
+            {activity.documentTitle || activity.collectionName || "文档库"}
+          </span>
+          {activity.collectionName && activity.documentTitle && (
+            <span className="hidden max-w-[160px] truncate text-[11px] text-muted-foreground sm:inline">
+              {activity.collectionName}
+            </span>
+          )}
+          <span
+            className={cn(
+              "shrink-0 rounded-full border px-2 py-0.5 text-[10px]",
+              activity.status === "error"
+                ? "border-destructive/30 bg-destructive/10 text-destructive"
+                : "border-emerald-500/30 bg-emerald-500/10 text-emerald-600 dark:text-emerald-300",
+            )}
+          >
+            {activity.status === "error" ? "失败" : "完成"}
+          </span>
+        </div>
+      ))}
+    </div>
+  );
+}
+
+function ToolCallGroup({ calls, className }: { calls: ToolCall[]; className?: string }) {
   const [expanded, setExpanded] = useState<Record<string, boolean>>({});
   const toggle = (id: string) => setExpanded((prev) => ({ ...prev, [id]: !prev[id] }));
   return (
-    <div className="rounded-xl border border-border/40 bg-muted/30 overflow-hidden animate-rise-in">
+    <div className={cn("overflow-hidden rounded-xl border border-border/40 bg-muted/30 animate-rise-in", className)}>
       <div className="flex items-center gap-2 px-3 py-1.5 border-b border-border/30 bg-muted/50">
         <Wrench className="size-3.5 text-muted-foreground" />
-        <span className="text-xs font-medium text-muted-foreground">Tool Calls</span>
+        <span className="text-xs font-medium text-muted-foreground">工具调用</span>
         <span className="ml-auto text-[11px] text-muted-foreground/70">{calls.length}</span>
       </div>
       <div className="flex flex-col divide-y divide-border/20">
@@ -826,12 +1460,200 @@ function ToolCallGroup({ calls }: { calls: ToolCall[] }) {
   );
 }
 
+function subagentStatusLabel(status: SubagentRun["status"]) {
+  switch (status) {
+    case "queued":
+      return "排队";
+    case "running":
+      return "运行中";
+    case "done":
+      return "完成";
+    case "error":
+      return "失败";
+    case "cancelled":
+      return "已取消";
+    default:
+      return status;
+  }
+}
+
+function subagentTone(status: SubagentRun["status"]) {
+  switch (status) {
+    case "running":
+      return "border-accent/50 bg-accent/12 text-accent";
+    case "done":
+      return "border-emerald-500/35 bg-emerald-500/10 text-emerald-600 dark:text-emerald-300";
+    case "error":
+      return "border-destructive/35 bg-destructive/10 text-destructive";
+    case "cancelled":
+      return "border-muted-foreground/25 bg-muted/30 text-muted-foreground";
+    default:
+      return "border-border/60 bg-muted/40 text-muted-foreground";
+  }
+}
+
+function inferSubagentType(run: SubagentRun) {
+  switch (run.kind) {
+    case "planner":
+      return "规划";
+    case "reviewer":
+      return "评审";
+    case "researcher":
+      return "研究";
+    case "worker":
+      return "执行";
+    case "agent":
+      return "智能体";
+    default:
+      break;
+  }
+  const text = `${run.name} ${run.rolePrompt}`.toLowerCase();
+  if (/(reviewer|review|critic|评审|审查|复核|审核)/.test(text)) return "评审";
+  if (/(planner|planning|plan|规划|计划)/.test(text)) return "规划";
+  if (/(researcher|research|调研|研究)/.test(text)) return "研究";
+  if (/(worker|execute|implement|执行|实现)/.test(text)) return "执行";
+  return "智能体";
+}
+
+function SubagentRunGroup({
+  runs,
+  optionResultsByMessageId,
+  className,
+}: {
+  runs: SubagentRun[];
+  optionResultsByMessageId: Record<string, OptionConfirmationEvent[]>;
+  className?: string;
+}) {
+  return (
+    <div className={cn("space-y-2 animate-rise-in", className)}>
+      {runs.map((run) => (
+        <SubagentRunCard
+          key={run.id}
+          run={run}
+          allRuns={runs}
+          optionResults={(optionResultsByMessageId[run.messageId] ?? EMPTY_OPTION_CONFIRMATIONS).filter(
+            (result) => result.subagentRunId === run.id,
+          )}
+        />
+      ))}
+    </div>
+  );
+}
+
+function SubagentRunCard({
+  run,
+  allRuns = EMPTY_SUBAGENT_RUNS,
+  optionResults = EMPTY_OPTION_CONFIRMATIONS,
+}: {
+  run: SubagentRun;
+  allRuns?: SubagentRun[];
+  optionResults?: OptionConfirmationEvent[];
+}) {
+  const [expanded, setExpanded] = useState<Record<string, boolean>>({});
+  const isOpen = expanded[run.id] ?? false;
+  const detail = run.result || run.error || run.task;
+  const typeLabel = inferSubagentType(run);
+  return (
+    <div className="overflow-hidden rounded-lg border border-border/45 bg-panel/55 shadow-sm">
+      <button
+        type="button"
+        onClick={() => setExpanded((prev) => ({ ...prev, [run.id]: !isOpen }))}
+        className="flex w-full items-center gap-2.5 px-3 py-2 text-left transition hover:bg-muted/35"
+      >
+        <Bot className="size-3.5 shrink-0 text-accent" />
+        <span className="shrink-0 rounded-full border border-border/50 bg-muted/30 px-2 py-0.5 text-[10px] leading-4 text-muted-foreground">
+          {typeLabel}
+        </span>
+        <span className="min-w-0 flex-1 truncate text-[13px] font-semibold leading-5">{run.name}</span>
+        <SubagentDependencyLabel run={run} allRuns={allRuns} />
+        <span className={cn("shrink-0 rounded-full border px-2 py-0.5 text-[10px] leading-4", subagentTone(run.status))}>
+          {subagentStatusLabel(run.status)}
+        </span>
+        <ChevronDown className={cn("size-3.5 shrink-0 text-muted-foreground transition-transform", isOpen && "rotate-180")} />
+      </button>
+      {isOpen && (
+        <div className="border-t border-border/30 px-3 py-2">
+          {optionResults.length > 0 && (
+            <OptionConfirmationResultGroup results={optionResults} className="mb-2 max-w-none" />
+          )}
+          <SubagentDetailScroll run={run} detail={detail} />
+        </div>
+      )}
+    </div>
+  );
+}
+
+function SubagentDependencyLabel({ run, allRuns }: { run: SubagentRun; allRuns: SubagentRun[] }) {
+  if (run.dependsOn.length === 0) return null;
+  const dependencyNames = run.dependsOn.map((id) => allRuns.find((item) => item.id === id)?.name ?? id);
+  const label =
+    dependencyNames.length === 1
+      ? `依赖 ${dependencyNames[0]}`
+      : `依赖 ${dependencyNames[0]} 等 ${dependencyNames.length} 个`;
+  return (
+    <Tooltip.Provider delayDuration={180}>
+      <Tooltip.Root>
+        <Tooltip.Trigger asChild>
+          <span className="max-w-[180px] shrink-0 truncate text-[10px] leading-4 text-muted-foreground/70">
+            {label}
+          </span>
+        </Tooltip.Trigger>
+        {dependencyNames.length > 1 && (
+          <Tooltip.Portal>
+            <Tooltip.Content
+              side="top"
+              sideOffset={6}
+              className="z-[90] max-w-[280px] rounded-md border border-border/70 bg-panel-strong px-2 py-1 text-[11px] leading-5 text-foreground shadow-xl"
+            >
+              {dependencyNames.join("、")}
+              <Tooltip.Arrow className="fill-panel-strong" />
+            </Tooltip.Content>
+          </Tooltip.Portal>
+        )}
+      </Tooltip.Root>
+    </Tooltip.Provider>
+  );
+}
+
+function SubagentDetailScroll({ run, detail }: { run: SubagentRun; detail: string }) {
+  return (
+    <StickToBottom className="relative h-36 overflow-hidden rounded-lg border border-border/35 bg-background/25" initial="instant" resize="smooth">
+      <StickToBottom.Content scrollClassName="h-full" className="space-y-2 px-3 py-2 text-xs leading-5 text-muted-foreground">
+        <div>
+          <div className="mb-0.5 text-[10px] font-semibold uppercase text-muted-foreground/70">任务</div>
+          <div className="whitespace-pre-wrap text-foreground/80">{run.task}</div>
+        </div>
+        {run.contextSummary && (
+          <div>
+            <div className="mb-0.5 text-[10px] font-semibold uppercase text-muted-foreground/70">上下文</div>
+            <div className="whitespace-pre-wrap">{run.contextSummary}</div>
+          </div>
+        )}
+        {detail && detail !== run.task && (
+          <div>
+            <div className="mb-0.5 text-[10px] font-semibold uppercase text-muted-foreground/70">
+              {run.error ? "错误" : "结果"}
+            </div>
+            <div className="whitespace-pre-wrap">{detail}</div>
+          </div>
+        )}
+        {run.dependsOn.length > 0 && (
+          <div className="text-[11px] text-muted-foreground/70">依赖 {run.dependsOn.length} 个子智能体</div>
+        )}
+      </StickToBottom.Content>
+    </StickToBottom>
+  );
+}
+
 function getTaskListAnchorMessageId(
   messageIds: string[],
   messagesById: Record<string, Message>,
   taskList: TaskList,
 ) {
-  for (let index = messageIds.length - 1; index >= 0; index -= 1) {
+  if (taskList.messageId && messageIds.includes(taskList.messageId)) {
+    return taskList.messageId;
+  }
+  for (let index = 0; index < messageIds.length; index += 1) {
     const message = messagesById[messageIds[index]];
     if (message?.role === "assistant" && message.runId === taskList.lastRunId) {
       return message.id;
@@ -857,11 +1679,26 @@ function taskItemTone(status: TaskList["items"][number]["status"]) {
   }
 }
 
-function TaskListCard({ taskList }: { taskList: TaskList }) {
+function taskItemStatusLabel(status: TaskList["items"][number]["status"]) {
+  switch (status) {
+    case "todo":
+      return "待办";
+    case "doing":
+      return "进行中";
+    case "done":
+      return "完成";
+    case "cancelled":
+      return "已取消";
+    default:
+      return status;
+  }
+}
+
+function TaskListCard({ taskList, className }: { taskList: TaskList; className?: string }) {
   const [open, setOpen] = useState(false);
   const doneCount = taskList.items.filter((item) => item.status === "done").length;
   return (
-    <div className="overflow-hidden rounded-lg border border-border/45 bg-panel/55 shadow-sm animate-rise-in">
+    <div className={cn("overflow-hidden rounded-lg border border-border/45 bg-panel/55 shadow-sm animate-rise-in", className)}>
       <button
         type="button"
         onClick={() => setOpen((value) => !value)}
@@ -900,6 +1737,127 @@ function TaskListPanel({ taskList }: { taskList: TaskList }) {
   );
 }
 
+function SubagentPanel({ runs }: { runs: SubagentRun[] }) {
+  if (runs.length === 0) {
+    return (
+      <div className="rounded-xl border border-dashed border-border/60 bg-muted/20 px-4 py-4 text-sm text-muted-foreground">
+        当前会话还没有运行时子智能体。
+      </div>
+    );
+  }
+  const sorted = [...runs].sort((left, right) => {
+    const leftActive = left.status === "queued" || left.status === "running";
+    const rightActive = right.status === "queued" || right.status === "running";
+    if (leftActive !== rightActive) return leftActive ? -1 : 1;
+    return Date.parse(right.createdAt) - Date.parse(left.createdAt);
+  });
+  return (
+    <div className="space-y-2">
+      {sorted.map((run) => <SubagentRunCard key={run.id} run={run} allRuns={runs} />)}
+    </div>
+  );
+}
+
+function DocumentActivityPanel({ activities }: { activities: DocumentActivity[] }) {
+  const resultActivities = useMemo(
+    () =>
+      [...activities]
+        .filter((activity) => activity.documentId || activity.collectionId)
+        .sort((left, right) => Date.parse(right.createdAt) - Date.parse(left.createdAt)),
+    [activities],
+  );
+  const [selectedActivityId, setSelectedActivityId] = useState<string | undefined>();
+  const selectedActivity =
+    resultActivities.find((activity) => activity.id === selectedActivityId) ?? resultActivities[0];
+  const selectedDocumentId =
+    selectedActivity?.action !== "delete_document" ? selectedActivity?.documentId : undefined;
+  const documentQuery = useQuery({
+    queryKey: ["document-result", selectedDocumentId],
+    enabled: Boolean(selectedDocumentId),
+    queryFn: () => commands.getDocument(selectedDocumentId!),
+  });
+
+  if (resultActivities.length === 0) {
+    return (
+      <div className="rounded-xl border border-dashed border-border/60 bg-muted/20 px-4 py-4 text-sm text-muted-foreground">
+        当前会话还没有可查看的文档结果。
+      </div>
+    );
+  }
+  const selectedDocument = documentQuery.data;
+  return (
+    <div className="space-y-3">
+      <div className="space-y-2">
+        {resultActivities.map((activity) => {
+          const active = selectedActivity?.id === activity.id;
+          return (
+            <button
+              key={activity.id}
+              type="button"
+              className={cn(
+                "w-full rounded-lg border px-3 py-2.5 text-left transition",
+                active ? "border-accent/35 bg-accent/10" : "border-border/50 bg-panel/70 hover:bg-muted/35",
+              )}
+              onClick={() => setSelectedActivityId(activity.id)}
+            >
+              <div className="flex items-center gap-2">
+                <FileText className="size-3.5 shrink-0 text-accent" />
+                <div className="min-w-0 flex-1 truncate text-[13px] font-semibold">
+                  {activity.documentTitle || activity.collectionName || "文档库"}
+                </div>
+              </div>
+              <div className="mt-1 flex items-center justify-between gap-2 text-[11px] text-muted-foreground">
+                <span>{documentActivityActionLabel(activity.action)}</span>
+                <span>{formatTime(activity.updatedAt)}</span>
+              </div>
+              {activity.collectionName && activity.documentTitle && (
+                <div className="mt-1 truncate text-[11px] text-muted-foreground/80">{activity.collectionName}</div>
+              )}
+            </button>
+          );
+        })}
+      </div>
+
+      <div className="rounded-xl border border-border/55 bg-panel/70 p-3">
+        <div className="mb-2 flex items-center justify-between gap-2">
+          <div className="min-w-0 truncate text-[13px] font-semibold">
+            {selectedActivity?.documentTitle || selectedActivity?.collectionName || "文档结果"}
+          </div>
+          <span className="shrink-0 text-[11px] text-muted-foreground">
+            {selectedActivity ? documentActivityActionLabel(selectedActivity.action) : ""}
+          </span>
+        </div>
+        {selectedActivity?.action === "delete_document" ? (
+          <div className="text-xs leading-5 text-muted-foreground">
+            该文档已删除，无法查看正文。{selectedActivity.detail ? ` ${selectedActivity.detail}` : ""}
+          </div>
+        ) : selectedActivity?.documentId ? (
+          documentQuery.isLoading ? (
+            <div className="text-xs text-muted-foreground">正在加载文档内容...</div>
+          ) : selectedDocument ? (
+            <div className="max-h-[360px] overflow-y-auto rounded-lg bg-background/35 px-3 py-2">
+              {selectedDocument.summary && (
+                <div className="mb-2 border-b border-border/50 pb-2 text-xs leading-5 text-muted-foreground">
+                  {selectedDocument.summary}
+                </div>
+              )}
+              <div className="markdown-body text-xs">
+                <XMarkdown content={selectedDocument.content} />
+              </div>
+            </div>
+          ) : (
+            <div className="text-xs leading-5 text-muted-foreground">没有找到该文档，可能已经被删除。</div>
+          )
+        ) : (
+          <div className="text-xs leading-5 text-muted-foreground">
+            {selectedActivity?.detail || "这是文档合集操作，没有单篇文档正文。"}
+          </div>
+        )}
+      </div>
+    </div>
+  );
+}
+
 function TaskListItems({ taskList, compact = false }: { taskList: TaskList; compact?: boolean }) {
   return (
     <div className={cn("space-y-1.5", compact && "space-y-1")}>
@@ -918,7 +1876,7 @@ function TaskListItems({ taskList, compact = false }: { taskList: TaskList; comp
             </div>
           </div>
           <div className="shrink-0 text-[9px] uppercase tracking-[0.08em] text-muted-foreground/70">
-            {item.status}
+            {taskItemStatusLabel(item.status)}
           </div>
         </div>
       ))}
@@ -926,20 +1884,52 @@ function TaskListItems({ taskList, compact = false }: { taskList: TaskList; comp
   );
 }
 
+function agentToolAccessLabel(value: AgentToolAccess) {
+  switch (value) {
+    case "none":
+      return "无工具";
+    case "readOnly":
+      return "只读工具";
+    case "all":
+      return "全部工具";
+    default:
+      return value;
+  }
+}
+
+function mcpStatusLabel(status: McpServerConfig["status"]) {
+  switch (status) {
+    case "running":
+      return "运行中";
+    case "error":
+      return "错误";
+    case "stopped":
+      return "已停止";
+    default:
+      return status;
+  }
+}
+
 function Inspector({
   providers,
+  agents,
   servers,
   onProviderSaved,
+  onAgentSaved,
+  onAgentDeleted,
   onMcpServerSaved,
   onMcpServerDeleted,
 }: {
   providers: ReturnType<typeof useAppStore.getState>["providers"];
+  agents: ReturnType<typeof useAppStore.getState>["agents"];
   servers: ReturnType<typeof useAppStore.getState>["mcpServers"];
   onProviderSaved: (provider: ProviderConfig) => void;
+  onAgentSaved: (agent: AgentDefinition) => void;
+  onAgentDeleted: (agentId: string) => void;
   onMcpServerSaved: (server: McpServerConfig) => void;
   onMcpServerDeleted: (serverId: string) => void;
 }) {
-  const [activeSection, setActiveSection] = useState<"providers" | "mcp" | "appearance">("providers");
+  const [activeSection, setActiveSection] = useState<"providers" | "agents" | "mcp" | "appearance">("providers");
   const [providerDraft, setProviderDraft] = useState({
     id: undefined as string | undefined,
     secretRef: undefined as string | undefined,
@@ -952,6 +1942,7 @@ function Inspector({
     apiKey: "",
   });
   const [providerDialogOpen, setProviderDialogOpen] = useState(false);
+  const [agentDialogOpen, setAgentDialogOpen] = useState(false);
   const [mcpDialogOpen, setMcpDialogOpen] = useState(false);
   const [mcpPreview, setMcpPreview] = useState<{ title: string; value: unknown } | undefined>();
   const [collapsedMcpServers, setCollapsedMcpServers] = useState<Record<string, boolean>>({});
@@ -966,9 +1957,22 @@ function Inspector({
     headers: "{}",
     enabled: true,
   });
+  const [agentDraft, setAgentDraft] = useState<AgentDefinition>({
+    id: "",
+    slug: "",
+    name: "",
+    description: "",
+    prompt: "",
+    toolAccess: "none",
+    builtIn: false,
+    enabled: true,
+    createdAt: "",
+    updatedAt: "",
+  });
   const sections = [
-    { id: "providers" as const, label: "供应商配置", icon: Cloud },
-    { id: "mcp" as const, label: "MCP 配置", icon: Server },
+    { id: "providers" as const, label: "供应商", icon: Cloud },
+    { id: "agents" as const, label: "智能体", icon: Bot },
+    { id: "mcp" as const, label: "工具", icon: Server },
     { id: "appearance" as const, label: "外观", icon: BrainCircuit },
   ];
   const parsedModelIds = providerDraft.modelIds
@@ -1050,6 +2054,34 @@ function Inspector({
       },
     });
     onProviderSaved(saved);
+  };
+  const createAgent = () => {
+    setAgentDraft({
+      id: `agent_${crypto.randomUUID()}`,
+      slug: "",
+      name: "",
+      description: "",
+      prompt: "",
+      toolAccess: "none",
+      builtIn: false,
+      enabled: true,
+      createdAt: "",
+      updatedAt: "",
+    });
+    setAgentDialogOpen(true);
+  };
+  const editAgent = (agent: AgentDefinition) => {
+    setAgentDraft(agent);
+    setAgentDialogOpen(true);
+  };
+  const saveAgent = async () => {
+    const saved = await commands.saveAgent(agentDraft);
+    onAgentSaved(saved);
+    setAgentDialogOpen(false);
+  };
+  const toggleAgentEnabled = async (agent: AgentDefinition) => {
+    const saved = await commands.saveAgent({ ...agent, enabled: !agent.enabled });
+    onAgentSaved(saved);
   };
   const createMcpServer = () => {
     setMcpDraft({
@@ -1149,18 +2181,87 @@ function Inspector({
       </aside>
 
       <section className="min-h-0 overflow-y-auto p-7">
+        {activeSection === "agents" && (
+          <SettingsPanel title="智能体" description="管理可通过 @标识 在输入框中本轮引用的全局提示词智能体。">
+            <div className="flex justify-end">
+              <Button size="sm" variant="primary" onClick={createAgent}>
+                <Plus className="size-4" />
+                添加智能体
+              </Button>
+            </div>
+            <div className="space-y-4">
+              {agents.map((agent) => (
+                <div key={agent.id} className="rounded-lg border bg-background/60 p-4">
+                  <div className="flex items-start justify-between gap-3">
+                    <div className="min-w-0">
+                      <div className="flex flex-wrap items-center gap-2">
+                        <div className="text-sm font-medium">{agent.name}</div>
+                        <span className="rounded-full bg-muted px-2 py-0.5 text-[11px] text-muted-foreground">
+                          @{agent.slug}
+                        </span>
+                        <span className="rounded-full bg-muted px-2 py-0.5 text-[11px] text-muted-foreground">
+                          {agentToolAccessLabel(agent.toolAccess)}
+                        </span>
+                        {agent.builtIn && (
+                          <span className="rounded-full bg-accent/10 px-2 py-0.5 text-[11px] text-accent">内置</span>
+                        )}
+                        {!agent.enabled && (
+                          <span className="rounded-full bg-muted px-2 py-0.5 text-[11px] text-muted-foreground">禁用</span>
+                        )}
+                      </div>
+                      {agent.description && (
+                        <div className="mt-1 text-xs text-muted-foreground">{agent.description}</div>
+                      )}
+                      <div className="mt-2 line-clamp-2 text-xs leading-5 text-muted-foreground">
+                        {agent.prompt}
+                      </div>
+                    </div>
+                    <div className="flex shrink-0 gap-1">
+                      <Button size="sm" variant="ghost" onClick={() => editAgent(agent)}>
+                        <Pencil className="size-3.5" />
+                        编辑
+                      </Button>
+                      <Button size="sm" variant={agent.enabled ? "quiet" : "ghost"} onClick={() => void toggleAgentEnabled(agent)}>
+                        <Power className="size-3.5" />
+                        {agent.enabled ? "禁用" : "启用"}
+                      </Button>
+                      {!agent.builtIn && (
+                        <Button
+                          size="sm"
+                          variant="ghost"
+                          onClick={() => void commands.deleteAgent(agent.id).then(() => onAgentDeleted(agent.id))}
+                        >
+                          <Trash2 className="size-3.5" />
+                        </Button>
+                      )}
+                    </div>
+                  </div>
+                </div>
+              ))}
+            </div>
+            <AgentDialog
+              open={agentDialogOpen}
+              onOpenChange={setAgentDialogOpen}
+              draft={agentDraft}
+              onDraftChange={setAgentDraft}
+              onSave={saveAgent}
+            />
+          </SettingsPanel>
+        )}
+
         {activeSection === "mcp" && (
-          <SettingsPanel title="MCP 配置" description="管理全局启用的 MCP servers，工具会自动参与聊天。">
+          <SettingsPanel title="工具配置" description="管理内置工具和全局启用的 MCP 服务器，工具会自动参与聊天。">
             <div className="flex justify-end">
               <Button size="sm" variant="primary" onClick={createMcpServer}>
                 <Plus className="size-4" />
-                添加 MCP Server
+                添加 MCP 服务器
               </Button>
             </div>
-            <div className="space-y-3">
+            <div className="space-y-4">
+              <BuiltInToolsCard />
               {servers.length === 0 ? (
                 <div className="rounded-lg border bg-background/60 px-4 py-8 text-center text-sm text-muted-foreground">
-                  还没有 MCP Server。
+                  还没有 MCP 服务器。
                 </div>
               ) : (
                 servers.map((server) => {
@@ -1176,7 +2277,7 @@ function Inspector({
                             onClick={() =>
                               setCollapsedMcpServers((prev) => ({ ...prev, [server.id]: !(prev[server.id] ?? false) }))
                             }
-                            aria-label={collapsed ? "展开 MCP 配置" : "折叠 MCP 配置"}
+                            aria-label={collapsed ? "展开 MCP 服务器配置" : "折叠 MCP 服务器配置"}
                           >
                             <ChevronDown className={cn("size-3.5 transition-transform", collapsed && "-rotate-90")} />
                           </button>
@@ -1191,10 +2292,10 @@ function Inspector({
                                   : "bg-muted text-muted-foreground",
                             )}
                           >
-                            {server.status}
+                            {mcpStatusLabel(server.status)}
                           </span>
                           <span className="rounded-full bg-muted px-2 py-0.5 text-[11px] text-muted-foreground">
-                            {server.transport === "stdio" ? "stdio" : "HTTP"}
+                            {server.transport === "stdio" ? "标准输入输出" : "HTTP"}
                           </span>
                         </div>
                         <div className="mt-1 truncate text-xs text-muted-foreground">
@@ -1236,7 +2337,7 @@ function Inspector({
                     <div className="mt-4 grid gap-3 md:grid-cols-3">
                       <CapabilityList
                         icon={<Wrench className="size-3.5" />}
-                        title={`Tools ${server.tools?.length ?? 0}`}
+                        title={`工具 ${server.tools?.length ?? 0}`}
                         items={(server.tools ?? []).map((tool) => ({
                           key: tool.name,
                           label: tool.title || tool.name,
@@ -1245,7 +2346,7 @@ function Inspector({
                       />
                       <CapabilityList
                         icon={<FileText className="size-3.5" />}
-                        title={`Resources ${server.resources?.length ?? 0}`}
+                        title={`资源 ${server.resources?.length ?? 0}`}
                         items={(server.resources ?? []).map((resource) => ({
                           key: resource.uri,
                           label: resource.title || resource.name,
@@ -1258,7 +2359,7 @@ function Inspector({
                       />
                       <CapabilityList
                         icon={<MessageSquarePlus className="size-3.5" />}
-                        title={`Prompts ${server.prompts?.length ?? 0}`}
+                        title={`提示词 ${server.prompts?.length ?? 0}`}
                         items={(server.prompts ?? []).map((prompt) => ({
                           key: prompt.name,
                           label: prompt.title || prompt.name,
@@ -1289,7 +2390,7 @@ function Inspector({
         )}
 
         {activeSection === "providers" && (
-          <SettingsPanel title="供应商配置" description="添加 OpenAI compatible 或其他供应商，配置 Base URL、Model ID 与 API Key。">
+          <SettingsPanel title="供应商配置" description="添加 OpenAI 兼容或其他供应商，配置基础 URL、模型 ID 与 API 密钥。">
             <div className="flex justify-end">
               <Button size="sm" variant="primary" onClick={createProvider}>
                 <Plus className="size-4" />
@@ -1317,7 +2418,7 @@ function Inspector({
                           </span>
                         </div>
                         <div className="mt-1 truncate text-xs text-muted-foreground">
-                          {provider.baseUrl || "Default endpoint"}
+                          {provider.baseUrl || "默认端点"}
                         </div>
                       </div>
                       <div className="flex shrink-0 items-center gap-2">
@@ -1367,7 +2468,7 @@ function Inspector({
                         {providerDraft.id ? "编辑供应商" : "添加供应商"}
                       </Dialog.Title>
                       <Dialog.Description className="mt-1 text-xs text-muted-foreground">
-                        多个 Model ID 可用换行或英文逗号分隔。
+                        多个模型 ID 可用换行或英文逗号分隔。
                       </Dialog.Description>
                     </div>
                     <Dialog.Close asChild>
@@ -1394,19 +2495,19 @@ function Inspector({
                       <TextField
                         label="名称"
                         value={providerDraft.label}
-                        placeholder="My OpenAI"
+                        placeholder="我的 OpenAI"
                         onChange={(label) => setProviderDraft((draft) => ({ ...draft, label }))}
                       />
                     </div>
                     <TextField
-                      label="Base URL"
+                      label="基础 URL"
                       value={providerDraft.baseUrl}
                       placeholder="https://api.openai.com/v1"
                       onChange={(baseUrl) => setProviderDraft((draft) => ({ ...draft, baseUrl }))}
                     />
                     <div className="grid grid-cols-2 gap-3">
                       <label className="block text-xs font-medium text-muted-foreground">
-                        <span className="mb-2 block">Model IDs</span>
+                        <span className="mb-2 block">模型 ID 列表</span>
                         <textarea
                           value={providerDraft.modelIds}
                           placeholder={"deepseek/deepseek-v4-flash\ngpt-4.1-mini"}
@@ -1416,7 +2517,7 @@ function Inspector({
                         />
                       </label>
                       <TextField
-                        label="API Key"
+                        label="API 密钥"
                         type="password"
                         value={providerDraft.apiKey}
                         placeholder="sk-..."
@@ -1449,6 +2550,391 @@ function Inspector({
         )}
       </section>
     </div>
+  );
+}
+
+function BuiltInToolsCard() {
+  return (
+    <div className="space-y-4">
+      {BUILTIN_TOOL_ITEMS.map((tool) => (
+        <div key={tool.key} className="rounded-lg border border-accent/20 bg-background/60 p-4">
+          <div className="flex items-start justify-between gap-3">
+            <div className="min-w-0">
+              <div className="flex flex-wrap items-center gap-2">
+                <Wrench className="size-3.5 shrink-0 text-muted-foreground" />
+                <div className="truncate text-sm font-medium">{tool.label}</div>
+                <Tooltip.Provider delayDuration={180}>
+                  <Tooltip.Root>
+                    <Tooltip.Trigger asChild>
+                      <span className="cursor-help rounded-full bg-accent/10 px-2 py-0.5 text-[11px] text-accent">
+                        内置工具
+                      </span>
+                    </Tooltip.Trigger>
+                    <Tooltip.Portal>
+                      <Tooltip.Content
+                        side="top"
+                        sideOffset={8}
+                        className="z-[90] max-w-[420px] whitespace-nowrap rounded-lg border border-border/70 bg-panel-strong px-3 py-2 text-xs leading-5 text-foreground shadow-xl data-[state=delayed-open]:animate-in data-[state=delayed-open]:fade-in-0 data-[state=delayed-open]:zoom-in-95"
+                      >
+                        {BUILTIN_TOOL_TOOLTIP}
+                        <Tooltip.Arrow className="fill-panel-strong" />
+                      </Tooltip.Content>
+                    </Tooltip.Portal>
+                  </Tooltip.Root>
+                </Tooltip.Provider>
+              </div>
+              <div className="mt-1 pl-5 text-xs leading-5 text-muted-foreground">{tool.detail}</div>
+            </div>
+          </div>
+        </div>
+      ))}
+    </div>
+  );
+}
+
+function DocumentLibrarySettings({ embedded = false }: { embedded?: boolean }) {
+  const [selectedCollectionId, setSelectedCollectionId] = useState<string | undefined>();
+  const [selectedDocumentId, setSelectedDocumentId] = useState<string | undefined>();
+  const [modalMode, setModalMode] = useState<"collection" | "document" | "import" | undefined>();
+  const [collectionDraft, setCollectionDraft] = useState({ name: "", description: "" });
+  const [documentDraft, setDocumentDraft] = useState({
+    id: undefined as string | undefined,
+    title: "",
+    content: "",
+    summary: "",
+    importPath: "",
+  });
+  const [pendingDeleteDocument, setPendingDeleteDocument] = useState<LibraryDocument | undefined>();
+  const collectionsQuery = useQuery({
+    queryKey: ["document-collections"],
+    queryFn: () => commands.listDocumentCollections(),
+  });
+  const collections = collectionsQuery.data ?? [];
+  const selectedCollection = collections.find((collection) => collection.id === selectedCollectionId) ?? collections[0];
+  useEffect(() => {
+    if (!selectedCollectionId && collections[0]) setSelectedCollectionId(collections[0].id);
+  }, [collections, selectedCollectionId]);
+  const documentsQuery = useQuery({
+    queryKey: ["documents", selectedCollection?.id],
+    enabled: Boolean(selectedCollection?.id),
+    queryFn: () => commands.listDocuments(selectedCollection!.id),
+  });
+  const documents = documentsQuery.data ?? [];
+  const selectedDocument = documents.find((document) => document.id === selectedDocumentId) ?? documents[0];
+  useEffect(() => {
+    if (!selectedDocumentId && documents[0]) setSelectedDocumentId(documents[0].id);
+    if (selectedDocumentId && documents.length > 0 && !documents.some((document) => document.id === selectedDocumentId)) {
+      setSelectedDocumentId(documents[0].id);
+    }
+  }, [documents, selectedDocumentId]);
+  const refresh = async () => {
+    await collectionsQuery.refetch();
+    await documentsQuery.refetch();
+  };
+  const startNewCollection = () => {
+    setCollectionDraft({ name: "", description: "" });
+    setModalMode("collection");
+  };
+  const startNewDocument = () => {
+    clearDocumentDraft();
+    setModalMode("document");
+  };
+  const startImportDocument = () => {
+    clearDocumentDraft();
+    setModalMode("import");
+  };
+  const saveCollection = async () => {
+    if (!collectionDraft.name.trim()) return;
+    const saved = await commands.saveDocumentCollection({
+      name: collectionDraft.name.trim(),
+      description: collectionDraft.description.trim() || undefined,
+    });
+    setCollectionDraft({ name: "", description: "" });
+    setSelectedCollectionId(saved.id);
+    setModalMode(undefined);
+    await refresh();
+  };
+  const editDocument = (document: LibraryDocument) => {
+    setDocumentDraft({
+      id: document.id,
+      title: document.title,
+      content: document.content,
+      summary: document.summary ?? "",
+      importPath: "",
+    });
+    setModalMode("document");
+  };
+  const clearDocumentDraft = () => setDocumentDraft({ id: undefined, title: "", content: "", summary: "", importPath: "" });
+  const saveDocument = async () => {
+    if (!selectedCollection || !documentDraft.title.trim() || !documentDraft.content.trim()) return;
+    const saved = await commands.saveDocument({
+      id: documentDraft.id,
+      collectionId: selectedCollection.id,
+      title: documentDraft.title.trim(),
+      content: documentDraft.content,
+      summary: documentDraft.summary.trim() || undefined,
+    });
+    setSelectedDocumentId(saved.id);
+    clearDocumentDraft();
+    setModalMode(undefined);
+    await refresh();
+  };
+  const importDocument = async () => {
+    if (!selectedCollection || !documentDraft.importPath.trim()) return;
+    const imported = await commands.importDocument({
+      collectionId: selectedCollection.id,
+      path: documentDraft.importPath.trim(),
+      title: documentDraft.title.trim() || undefined,
+      summary: documentDraft.summary.trim() || undefined,
+    });
+    setSelectedDocumentId(imported.id);
+    clearDocumentDraft();
+    setModalMode(undefined);
+    await refresh();
+  };
+  const deleteDocument = async () => {
+    if (!pendingDeleteDocument) return;
+    await commands.deleteDocument(pendingDeleteDocument.id);
+    setPendingDeleteDocument(undefined);
+    setSelectedDocumentId(undefined);
+    await documentsQuery.refetch();
+  };
+
+  const content = (
+      <div className={cn("flex min-h-0 flex-col overflow-hidden", embedded ? "h-full" : "h-[min(620px,calc(100vh-210px))] min-h-[480px]")}>
+        <div className="flex shrink-0 justify-end gap-2 pb-4">
+            <Button size="sm" variant="ghost" onClick={startNewCollection}>
+              <Plus className="size-4" />
+              新建合集
+            </Button>
+            <Button size="sm" variant="ghost" disabled={!selectedCollection} onClick={startImportDocument}>
+              <FileText className="size-4" />
+              导入文档
+            </Button>
+            <Button size="sm" variant="primary" disabled={!selectedCollection} onClick={startNewDocument}>
+              <Plus className="size-4" />
+              新建文档
+            </Button>
+        </div>
+
+        <div className="grid min-h-0 flex-1 grid-cols-[300px_minmax(0,1fr)] gap-4">
+          <aside className="min-h-0 overflow-y-auto rounded-xl border bg-background/55 p-3">
+            <div className="mb-3 flex items-center justify-between gap-2 px-1">
+              <div className="truncate text-sm font-semibold">目录</div>
+              <div className="shrink-0 text-[11px] text-muted-foreground">
+                {collections.length} 个合集 · {documents.length} 篇文档
+              </div>
+            </div>
+            {collections.length === 0 ? (
+              <div className="rounded-lg border border-dashed bg-muted/20 px-3 py-4 text-sm text-muted-foreground">
+                还没有文档合集。
+              </div>
+            ) : (
+              <div className="space-y-4">
+                {collections.map((collection) => {
+                  const collectionActive = selectedCollection?.id === collection.id;
+                  const collectionDocuments = collectionActive ? documents : [];
+                  return (
+                    <div key={collection.id} className="space-y-1">
+                      <button
+                        className={cn(
+                          "flex w-full items-center gap-2 rounded-lg px-3 py-2 text-left transition",
+                          collectionActive ? "bg-accent/10 text-accent" : "hover:bg-muted/50",
+                        )}
+                        onClick={() => {
+                          setSelectedCollectionId(collection.id);
+                          setSelectedDocumentId(undefined);
+                        }}
+                      >
+                        <Folder className="size-3.5 shrink-0" />
+                        <span className="min-w-0 flex-1 truncate text-sm font-medium">{collection.name}</span>
+                      </button>
+                      {collectionActive && (
+                        <div className="ml-4 space-y-1 border-l border-border/50 pl-2">
+                          {collectionDocuments.length === 0 ? (
+                            <div className="px-2 py-2 text-xs text-muted-foreground">当前合集还没有文档。</div>
+                          ) : (
+                            collectionDocuments.map((document) => (
+                              <button
+                                key={document.id}
+                                className={cn(
+                                  "flex w-full items-center gap-2 rounded-md px-2 py-1.5 text-left text-xs transition",
+                                  selectedDocument?.id === document.id
+                                    ? "bg-panel-strong shadow-sm"
+                                    : "hover:bg-muted/45",
+                                )}
+                                onClick={() => {
+                                  setSelectedDocumentId(document.id);
+                                }}
+                              >
+                                <FileText className="size-3 shrink-0 text-muted-foreground" />
+                                <span className="min-w-0 flex-1 truncate">{document.title}</span>
+                              </button>
+                            ))
+                          )}
+                        </div>
+                      )}
+                    </div>
+                  );
+                })}
+              </div>
+            )}
+          </aside>
+
+          <section className="min-h-0 overflow-y-auto rounded-xl border bg-background/55 p-5">
+            {selectedDocument ? (
+              <div className="mx-auto max-w-3xl">
+                <div className="mb-4 flex items-start justify-between gap-3 border-b pb-3">
+                  <div className="min-w-0">
+                    <h3 className="truncate text-xl font-semibold">{selectedDocument.title}</h3>
+                    {selectedDocument.summary && (
+                      <p className="mt-2 text-sm leading-6 text-muted-foreground">{selectedDocument.summary}</p>
+                    )}
+                  </div>
+                  <div className="flex shrink-0 gap-2">
+                    <Button size="sm" variant="ghost" onClick={() => editDocument(selectedDocument)}>
+                      编辑
+                    </Button>
+                    <Button size="sm" variant="ghost" onClick={() => setPendingDeleteDocument(selectedDocument)}>
+                      <Trash2 className="size-3.5" />
+                    </Button>
+                  </div>
+                </div>
+                <div className="markdown-body">
+                  <XMarkdown content={selectedDocument.content} />
+                </div>
+              </div>
+            ) : (
+              <div className="grid h-full place-items-center rounded-xl border border-dashed bg-muted/15 text-sm text-muted-foreground">
+                选择左侧文档，或通过上方按钮新建/导入。
+              </div>
+            )}
+          </section>
+        </div>
+
+        <Dialog.Root open={modalMode === "collection"} onOpenChange={(open) => !open && setModalMode(undefined)}>
+          <Dialog.Portal>
+            <Dialog.Overlay className="fixed inset-0 z-[70] bg-black/35 backdrop-blur-sm" />
+            <Dialog.Content className="fixed left-1/2 top-1/2 z-[71] w-[min(520px,calc(100vw-48px))] -translate-x-1/2 -translate-y-1/2 rounded-xl border bg-panel-strong p-5 shadow-2xl outline-none">
+              <Dialog.Title className="text-base font-semibold">新建合集</Dialog.Title>
+              <Dialog.Description className="mt-1 text-xs text-muted-foreground">合集用于组织一组相关文档。</Dialog.Description>
+              <div className="mt-4 grid gap-3">
+                <input
+                  value={collectionDraft.name}
+                  onChange={(event) => setCollectionDraft((draft) => ({ ...draft, name: event.target.value }))}
+                  placeholder="合集名称"
+                  className="w-full rounded-lg border bg-panel-strong px-3 py-2 text-sm outline-none focus:border-accent/40"
+                />
+                <textarea
+                  value={collectionDraft.description}
+                  onChange={(event) => setCollectionDraft((draft) => ({ ...draft, description: event.target.value }))}
+                  placeholder="描述"
+                  rows={3}
+                  className="w-full resize-none rounded-lg border bg-panel-strong px-3 py-2 text-sm outline-none focus:border-accent/40"
+                />
+                <div className="flex justify-end gap-2">
+                  <Button size="sm" variant="ghost" onClick={() => setModalMode(undefined)}>
+                    取消
+                  </Button>
+                  <Button size="sm" variant="primary" disabled={!collectionDraft.name.trim()} onClick={() => void saveCollection()}>
+                    创建合集
+                  </Button>
+                </div>
+              </div>
+            </Dialog.Content>
+          </Dialog.Portal>
+        </Dialog.Root>
+
+        <Dialog.Root open={modalMode === "document" || modalMode === "import"} onOpenChange={(open) => !open && setModalMode(undefined)}>
+          <Dialog.Portal>
+            <Dialog.Overlay className="fixed inset-0 z-[70] bg-black/35 backdrop-blur-sm" />
+            <Dialog.Content className="fixed left-1/2 top-1/2 z-[71] w-[min(760px,calc(100vw-48px))] -translate-x-1/2 -translate-y-1/2 rounded-xl border bg-panel-strong p-5 shadow-2xl outline-none">
+              <Dialog.Title className="text-base font-semibold">
+                {modalMode === "import" ? "导入文档" : documentDraft.id ? "编辑文档" : "新建文档"}
+              </Dialog.Title>
+              <Dialog.Description className="mt-1 text-xs text-muted-foreground">
+                {modalMode === "import" ? "支持 .txt/.md/.markdown 本地路径。" : "正文使用 Markdown 保存。"}
+              </Dialog.Description>
+              <div className="mt-4 grid gap-3">
+                <input
+                  value={documentDraft.title}
+                  onChange={(event) => setDocumentDraft((draft) => ({ ...draft, title: event.target.value }))}
+                  placeholder="文档标题"
+                  className="w-full rounded-lg border bg-panel-strong px-3 py-2 text-sm outline-none focus:border-accent/40"
+                />
+                {modalMode === "import" && (
+                  <input
+                    value={documentDraft.importPath}
+                    onChange={(event) => setDocumentDraft((draft) => ({ ...draft, importPath: event.target.value }))}
+                    placeholder="/path/to/document.md"
+                    className="w-full rounded-lg border bg-panel-strong px-3 py-2 text-sm outline-none focus:border-accent/40"
+                  />
+                )}
+                <textarea
+                  value={documentDraft.summary}
+                  onChange={(event) => setDocumentDraft((draft) => ({ ...draft, summary: event.target.value }))}
+                  placeholder="摘要，可留空自动生成"
+                  rows={2}
+                  className="w-full resize-none rounded-lg border bg-panel-strong px-3 py-2 text-sm outline-none focus:border-accent/40"
+                />
+                {modalMode === "document" && (
+                  <textarea
+                    value={documentDraft.content}
+                    onChange={(event) => setDocumentDraft((draft) => ({ ...draft, content: event.target.value }))}
+                    placeholder="Markdown 正文"
+                    rows={12}
+                    className="max-h-[44vh] w-full resize-y rounded-lg border bg-panel-strong px-3 py-2 text-sm outline-none focus:border-accent/40"
+                  />
+                )}
+                <div className="flex justify-end gap-2">
+                  <Button size="sm" variant="ghost" onClick={() => setModalMode(undefined)}>
+                    取消
+                  </Button>
+                  {modalMode === "import" ? (
+                    <Button size="sm" variant="primary" disabled={!selectedCollection || !documentDraft.importPath.trim()} onClick={() => void importDocument()}>
+                      导入
+                    </Button>
+                  ) : (
+                    <Button size="sm" variant="primary" disabled={!selectedCollection || !documentDraft.title.trim() || !documentDraft.content.trim()} onClick={() => void saveDocument()}>
+                      保存
+                    </Button>
+                  )}
+                </div>
+              </div>
+            </Dialog.Content>
+          </Dialog.Portal>
+        </Dialog.Root>
+
+        <Dialog.Root open={!!pendingDeleteDocument} onOpenChange={(open) => !open && setPendingDeleteDocument(undefined)}>
+          <Dialog.Portal>
+            <Dialog.Overlay className="fixed inset-0 z-[70] bg-black/35 backdrop-blur-sm" />
+            <Dialog.Content className="fixed left-1/2 top-1/2 z-[71] w-[min(520px,calc(100vw-48px))] -translate-x-1/2 -translate-y-1/2 rounded-xl border bg-panel-strong p-5 shadow-2xl outline-none">
+              <Dialog.Title className="text-base font-semibold">需要确认选项</Dialog.Title>
+              <Dialog.Description className="mt-2 text-sm text-muted-foreground">
+                确认删除文档「{pendingDeleteDocument?.title}」？此操作不可撤销。
+              </Dialog.Description>
+              <div className="mt-4 flex justify-end gap-2">
+                <Button size="sm" variant="ghost" onClick={() => setPendingDeleteDocument(undefined)}>
+                  取消
+                </Button>
+                <Button size="sm" variant="primary" onClick={() => void deleteDocument()}>
+                  删除
+                </Button>
+              </div>
+            </Dialog.Content>
+          </Dialog.Portal>
+        </Dialog.Root>
+      </div>
+  );
+
+  if (embedded) {
+    return content;
+  }
+
+  return (
+    <SettingsPanel title="文档库" description="管理可供 LLM 检索、读取和维护的本地知识文档。">
+      {content}
+    </SettingsPanel>
   );
 }
 
@@ -1488,6 +2974,105 @@ function CapabilityList({
   );
 }
 
+function AgentDialog({
+  open,
+  onOpenChange,
+  draft,
+  onDraftChange,
+  onSave,
+}: {
+  open: boolean;
+  onOpenChange: (open: boolean) => void;
+  draft: AgentDefinition;
+  onDraftChange: React.Dispatch<React.SetStateAction<AgentDefinition>>;
+  onSave: () => void;
+}) {
+  const canSave = draft.name.trim() && draft.slug.trim() && draft.prompt.trim();
+  return (
+    <Dialog.Root open={open} onOpenChange={onOpenChange}>
+      <Dialog.Portal>
+        <Dialog.Overlay className="fixed inset-0 z-[60] bg-black/35 backdrop-blur-sm data-[state=open]:animate-in data-[state=open]:fade-in-0" />
+        <Dialog.Content className="fixed left-1/2 top-1/2 z-[61] w-[min(760px,calc(100vw-48px))] -translate-x-1/2 -translate-y-1/2 rounded-xl border bg-panel-strong p-5 shadow-2xl outline-none data-[state=open]:animate-in data-[state=open]:fade-in-0 data-[state=open]:zoom-in-95">
+          <div className="mb-5 flex items-start justify-between gap-4">
+            <div>
+              <Dialog.Title className="text-base font-semibold">{draft.builtIn ? "编辑内置智能体" : "编辑智能体"}</Dialog.Title>
+              <Dialog.Description className="mt-1 text-xs text-muted-foreground">
+                输入框中使用 @{draft.slug || "标识"} 可让该智能体在本轮生效。
+              </Dialog.Description>
+            </div>
+            <Dialog.Close asChild>
+              <Button className="size-8 rounded-xl" size="icon" variant="ghost">
+                <X className="size-4" />
+              </Button>
+            </Dialog.Close>
+          </div>
+          <div className="grid gap-3">
+            <div className="grid grid-cols-2 gap-3">
+              <TextField
+                label="名称"
+                value={draft.name}
+                placeholder="研究员"
+                onChange={(name) => onDraftChange((item) => ({ ...item, name }))}
+              />
+              <TextField
+                label="标识"
+                value={draft.slug}
+                placeholder="researcher"
+                onChange={(slug) => onDraftChange((item) => ({ ...item, slug }))}
+              />
+            </div>
+            <TextField
+              label="描述"
+              value={draft.description ?? ""}
+              placeholder="这个智能体适合处理什么任务"
+              onChange={(description) => onDraftChange((item) => ({ ...item, description }))}
+            />
+            <label className="block text-xs font-medium text-muted-foreground">
+              <span className="mb-2 block">工具权限</span>
+              <Select
+                value={draft.toolAccess}
+                onValueChange={(toolAccess) =>
+                  onDraftChange((item) => ({ ...item, toolAccess: toolAccess as AgentToolAccess }))
+                }
+                options={[
+                  { label: "无工具", value: "none" },
+                  { label: "只读工具", value: "readOnly" },
+                  { label: "全部工具", value: "all" },
+                ]}
+              />
+            </label>
+            <TextareaField
+              label="提示词"
+              value={draft.prompt}
+              placeholder="定义智能体的角色、边界和输出风格"
+              onChange={(prompt) => onDraftChange((item) => ({ ...item, prompt }))}
+            />
+            <label className="flex items-center gap-2 text-sm">
+              <input
+                type="checkbox"
+                checked={draft.enabled}
+                onChange={(event) => onDraftChange((item) => ({ ...item, enabled: event.target.checked }))}
+                className="accent-[hsl(var(--accent))]"
+              />
+              启用后可在输入框通过 @ 引用
+            </label>
+            <div className="flex justify-end gap-2 pt-2">
+              <Dialog.Close asChild>
+                <Button size="sm" variant="ghost">
+                  取消
+                </Button>
+              </Dialog.Close>
+              <Button size="sm" variant="primary" disabled={!canSave} onClick={onSave}>
+                保存
+              </Button>
+            </div>
+          </div>
+        </Dialog.Content>
+      </Dialog.Portal>
+    </Dialog.Root>
+  );
+}
+
 function McpServerDialog({
   open,
   onOpenChange,
@@ -1520,9 +3105,9 @@ function McpServerDialog({
         <Dialog.Content className="fixed left-1/2 top-1/2 z-[61] w-[min(760px,calc(100vw-48px))] -translate-x-1/2 -translate-y-1/2 rounded-xl border bg-panel-strong p-5 shadow-2xl outline-none data-[state=open]:animate-in data-[state=open]:fade-in-0 data-[state=open]:zoom-in-95">
           <div className="mb-5 flex items-start justify-between gap-4">
             <div>
-              <Dialog.Title className="text-base font-semibold">{draft.id ? "编辑 MCP Server" : "添加 MCP Server"}</Dialog.Title>
+              <Dialog.Title className="text-base font-semibold">{draft.id ? "编辑 MCP 服务器" : "添加 MCP 服务器"}</Dialog.Title>
               <Dialog.Description className="mt-1 text-xs text-muted-foreground">
-                支持 stdio 与 Streamable HTTP；headers 必须是 JSON object。
+                支持标准输入输出与流式 HTTP；请求头必须是 JSON 对象。
               </Dialog.Description>
             </div>
             <Dialog.Close asChild>
@@ -1536,19 +3121,19 @@ function McpServerDialog({
               <TextField
                 label="名称"
                 value={draft.name}
-                placeholder="Filesystem"
+                placeholder="文件系统"
                 onChange={(name) => onDraftChange((item) => ({ ...item, name }))}
               />
               <label className="block text-xs font-medium text-muted-foreground">
-                <span className="mb-2 block">Transport</span>
+                <span className="mb-2 block">传输方式</span>
                 <Select
                   value={draft.transport}
                   onValueChange={(transport) =>
                     onDraftChange((item) => ({ ...item, transport: transport as McpServerConfig["transport"] }))
                   }
                   options={[
-                    { label: "stdio", value: "stdio" },
-                    { label: "Streamable HTTP", value: "streamableHttp" },
+                    { label: "标准输入输出", value: "stdio" },
+                    { label: "流式 HTTP", value: "streamableHttp" },
                   ]}
                 />
               </label>
@@ -1557,19 +3142,19 @@ function McpServerDialog({
             {draft.transport === "stdio" ? (
               <>
                 <TextField
-                  label="Command"
+                  label="命令"
                   value={draft.command}
                   placeholder="npx"
                   onChange={(command) => onDraftChange((item) => ({ ...item, command }))}
                 />
                 <TextareaField
-                  label="Args"
+                  label="参数"
                   value={draft.args}
                   placeholder={"-y @modelcontextprotocol/server-filesystem /Users/fwgood/WebstormProjects/tinya"}
                   onChange={(args) => onDraftChange((item) => ({ ...item, args }))}
                 />
                 <TextareaField
-                  label="Env"
+                  label="环境变量"
                   value={draft.env}
                   placeholder="KEY=value"
                   onChange={(env) => onDraftChange((item) => ({ ...item, env }))}
@@ -1578,13 +3163,13 @@ function McpServerDialog({
             ) : (
               <>
                 <TextField
-                  label="URL"
+                  label="地址 URL"
                   value={draft.url}
                   placeholder="http://127.0.0.1:3000/mcp"
                   onChange={(url) => onDraftChange((item) => ({ ...item, url }))}
                 />
                 <TextareaField
-                  label="Headers JSON"
+                  label="请求头 JSON"
                   value={draft.headers}
                   placeholder={'{\n  "Authorization": "Bearer ..."\n}'}
                   onChange={(headers) => onDraftChange((item) => ({ ...item, headers }))}
@@ -1639,37 +3224,152 @@ function PreviewDialog({
   );
 }
 
-function ToolApprovalDialog({
+function ToolApprovalConfirmationBar({
   approval,
   onRespond,
 }: {
   approval?: McpToolApprovalEvent;
   onRespond: (approved: boolean) => void | Promise<void>;
 }) {
+  const [submitting, setSubmitting] = useState(false);
+  useEffect(() => {
+    setSubmitting(false);
+  }, [approval?.approvalId]);
+  if (!approval) return null;
+  const respond = async (approved: boolean) => {
+    if (submitting) return;
+    setSubmitting(true);
+    try {
+      await onRespond(approved);
+    } finally {
+      setSubmitting(false);
+    }
+  };
   return (
-    <Dialog.Root open={!!approval}>
-      <Dialog.Portal>
-        <Dialog.Overlay className="fixed inset-0 z-[80] bg-black/45 backdrop-blur-sm" />
-        <Dialog.Content className="fixed left-1/2 top-1/2 z-[81] w-[min(560px,calc(100vw-40px))] -translate-x-1/2 -translate-y-1/2 rounded-xl border bg-panel-strong p-5 shadow-2xl outline-none">
-          <Dialog.Title className="text-base font-semibold">允许 MCP 工具调用？</Dialog.Title>
-          <Dialog.Description className="mt-2 text-sm text-muted-foreground">
-            {approval?.serverName} / {approval?.toolName}
-          </Dialog.Description>
-          <div className="mt-3 rounded-lg bg-muted/45 p-3 text-xs text-muted-foreground">{approval?.reason}</div>
-          <pre className="mt-3 max-h-48 overflow-auto rounded-lg bg-background/70 p-3 text-xs">
-            {JSON.stringify(approval?.arguments ?? {}, null, 2)}
-          </pre>
-          <div className="mt-4 flex justify-end gap-2">
-            <Button size="sm" variant="ghost" onClick={() => void onRespond(false)}>
-              拒绝
-            </Button>
-            <Button size="sm" variant="primary" onClick={() => void onRespond(true)}>
-              允许
-            </Button>
+    <div className="rounded-xl border border-accent/30 bg-accent/[0.06] p-4">
+      <div className="flex items-start justify-between gap-3">
+        <div className="min-w-0">
+          <div className="text-sm font-semibold">需要确认工具调用</div>
+          <div className="mt-1 truncate text-sm text-muted-foreground">
+            {approval.serverName} / {approval.toolName}
           </div>
-        </Dialog.Content>
-      </Dialog.Portal>
-    </Dialog.Root>
+        </div>
+        <Wrench className="size-4 shrink-0 text-accent" />
+      </div>
+      <div className="mt-3 rounded-lg bg-background/45 px-3 py-2 text-xs leading-5 text-muted-foreground">
+        {approval.reason}
+      </div>
+      <pre className="mt-2 max-h-28 overflow-auto rounded-lg bg-background/60 p-2 text-[11px] text-muted-foreground">
+        {JSON.stringify(approval.arguments ?? {}, null, 2)}
+      </pre>
+      <div className="mt-3 flex justify-end gap-2">
+        <Button size="sm" variant="ghost" disabled={submitting} onClick={() => void respond(false)}>
+          拒绝
+        </Button>
+        <Button size="sm" variant="primary" disabled={submitting} onClick={() => void respond(true)}>
+          允许
+        </Button>
+      </div>
+    </div>
+  );
+}
+
+function OptionConfirmationBar({
+  confirmation,
+  onRespond,
+}: {
+  confirmation?: OptionConfirmationEvent;
+  onRespond: (payload: {
+    confirmationId: string;
+    selectedOptionId?: string;
+    customValue?: string;
+    cancelled: boolean;
+  }) => void | Promise<void>;
+}) {
+  const [selectedOptionId, setSelectedOptionId] = useState<string | undefined>();
+  const [customValue, setCustomValue] = useState("");
+  const [submitting, setSubmitting] = useState(false);
+
+  useEffect(() => {
+    setSelectedOptionId(undefined);
+    setCustomValue("");
+    setSubmitting(false);
+  }, [confirmation?.confirmationId]);
+
+  if (!confirmation) return null;
+
+  const custom = customValue.trim();
+  const canSubmit = Boolean(selectedOptionId || custom);
+  const submit = async (cancelled: boolean) => {
+    if (submitting) return;
+    if (!cancelled && !canSubmit) return;
+    setSubmitting(true);
+    try {
+      await onRespond({
+        confirmationId: confirmation.confirmationId,
+        selectedOptionId: custom ? undefined : selectedOptionId,
+        customValue: custom || undefined,
+        cancelled,
+      });
+    } finally {
+      setSubmitting(false);
+    }
+  };
+
+  return (
+    <div className="mb-2 border-b border-border/45 px-2 pb-3 animate-rise-in">
+      <div className="flex flex-wrap items-center gap-2">
+        <span className="text-xs font-semibold text-muted-foreground">需要确认选项</span>
+        {confirmation.source === "subagent" && (
+          <span className="rounded-full border border-border/60 bg-muted/35 px-2 py-0.5 text-[11px] font-medium text-muted-foreground">
+            来自子智能体：{confirmation.subagentName ?? "未命名"}
+          </span>
+        )}
+      </div>
+      <div className="mt-2 text-sm leading-6 text-foreground/90">{confirmation.question}</div>
+      <div className="mt-2 flex flex-wrap gap-2">
+        {confirmation.options.map((option) => (
+          <button
+            key={option.id}
+            type="button"
+            className={cn(
+              "rounded-lg border px-3 py-1.5 text-left text-sm transition",
+              selectedOptionId === option.id && !custom
+                ? "border-accent/40 bg-accent/10 text-accent"
+                : "border-border/60 bg-background/45 hover:border-accent/25 hover:bg-muted/45",
+            )}
+            onClick={() => {
+              setSelectedOptionId(option.id);
+              setCustomValue("");
+            }}
+          >
+            <span className="font-medium">{option.label}</span>
+            {option.description && (
+              <span className="ml-2 text-xs text-muted-foreground">{option.description}</span>
+            )}
+          </button>
+        ))}
+      </div>
+      {confirmation.allowCustom && (
+        <input
+          className="mt-2 h-8 w-full rounded-lg border border-border/60 bg-background/45 px-3 text-sm outline-none transition placeholder:text-muted-foreground focus:border-accent/35 focus:ring-2 focus:ring-accent/15"
+          value={customValue}
+          onChange={(event) => {
+            setCustomValue(event.target.value);
+            if (event.target.value.trim()) setSelectedOptionId(undefined);
+          }}
+          placeholder="输入自定义选项..."
+        />
+      )}
+      <div className="mt-2 flex justify-end gap-2">
+        <Button size="sm" variant="ghost" disabled={submitting} onClick={() => void submit(true)}>
+          取消
+        </Button>
+        <Button size="sm" variant="primary" disabled={submitting || !canSubmit} onClick={() => void submit(false)}>
+          确认
+        </Button>
+      </div>
+    </div>
   );
 }
 
@@ -1687,9 +3387,9 @@ function SettingsDialog({
       <Dialog.Portal>
         <Dialog.Overlay className="fixed inset-0 z-40 bg-black/45 backdrop-blur-md data-[state=open]:animate-in data-[state=open]:fade-in-0" />
         <Dialog.Content className="fixed left-1/2 top-1/2 z-50 w-[min(1080px,calc(100vw-56px))] -translate-x-1/2 -translate-y-1/2 overflow-hidden rounded-xl border bg-panel-strong shadow-2xl outline-none data-[state=open]:animate-in data-[state=open]:fade-in-0 data-[state=open]:zoom-in-95">
-          <Dialog.Title className="sr-only">Settings</Dialog.Title>
+          <Dialog.Title className="sr-only">设置</Dialog.Title>
           <Dialog.Close asChild>
-            <Button className="absolute right-3 top-3 z-10 size-8 rounded-xl" size="icon" variant="ghost" aria-label="Close settings">
+            <Button className="absolute right-3 top-3 z-10 size-8 rounded-xl" size="icon" variant="ghost" aria-label="关闭设置">
               <X className="size-4" />
             </Button>
           </Dialog.Close>
@@ -1710,12 +3410,12 @@ function SettingsPanel({
   children: React.ReactNode;
 }) {
   return (
-    <section className="mx-auto max-w-3xl space-y-6">
+    <section className="mx-auto max-w-3xl space-y-4">
       <div>
         <h2 className="text-xl font-semibold tracking-tight">{title}</h2>
         <p className="mt-1 text-sm text-muted-foreground">{description}</p>
       </div>
-      <div className="space-y-5">{children}</div>
+      <div className="space-y-4">{children}</div>
     </section>
   );
 }

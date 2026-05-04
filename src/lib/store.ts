@@ -1,13 +1,17 @@
 import { create } from "zustand";
 import type {
+  AgentDefinition,
   AppRunEvent,
   ChatRun,
   Conversation,
+  DocumentActivity,
   McpProfile,
   McpServerConfig,
   McpToolApprovalEvent,
   Message,
+  OptionConfirmationEvent,
   ProviderConfig,
+  SubagentRun,
   TaskList,
   ToolCall,
 } from "./types";
@@ -31,9 +35,16 @@ interface AppState {
   activeRunIdByConversationId: Record<string, string | undefined>;
   pendingCancellationByRunId: Record<string, { requestedAt: string }>;
   toolCallsByRunId: Record<string, ToolCall[]>;
+  subagentRunsByConversationId: Record<string, SubagentRun[]>;
+  documentActivitiesByConversationId: Record<string, DocumentActivity[]>;
   taskListByConversationId: Record<string, TaskList | undefined>;
   approvalsByConversationId: Record<string, McpToolApprovalEvent[]>;
+  optionConfirmationsByConversationId: Record<string, OptionConfirmationEvent[]>;
+  optionConfirmationResultsByMessageId: Record<string, OptionConfirmationEvent[]>;
+  draftsByConversationId: Record<string, string>;
+  draftModelByConversationId: Record<string, string>;
   providers: ProviderConfig[];
+  agents: AgentDefinition[];
   mcpServers: McpServerConfig[];
   mcpProfiles: McpProfile[];
   activeConversationId?: string;
@@ -41,18 +52,28 @@ interface AppState {
   hydrate: (payload: {
     conversations: Conversation[];
     providers: ProviderConfig[];
+    agents?: AgentDefinition[];
     mcpServers: McpServerConfig[];
     mcpProfiles: McpProfile[];
   }) => void;
   setActiveConversation: (id: string) => void;
+  setConversationDraft: (conversationId: string, draft: string) => void;
+  clearConversationDraft: (conversationId: string) => void;
+  setConversationDraftModel: (conversationId: string, modelValue: string) => void;
+  clearConversationDraftModel: (conversationId: string) => void;
   setMessages: (conversationId: string, messages: Message[]) => void;
   upsertMessages: (messages: Message[]) => void;
   setRuns: (conversationId: string, runs: ChatRun[]) => void;
   setToolCalls: (conversationId: string, toolCalls: ToolCall[]) => void;
+  setSubagentRuns: (conversationId: string, runs: SubagentRun[]) => void;
+  setDocumentActivities: (conversationId: string, activities: DocumentActivity[]) => void;
+  setOptionConfirmations: (conversationId: string, confirmations: OptionConfirmationEvent[]) => void;
   setTaskList: (conversationId: string, taskList: TaskList | undefined) => void;
   upsertConversation: (conversation: Conversation) => void;
   removeConversation: (conversationId: string) => void;
   upsertProvider: (provider: ProviderConfig) => void;
+  upsertAgent: (agent: AgentDefinition) => void;
+  removeAgent: (agentId: string) => void;
   upsertMcpServer: (server: McpServerConfig) => void;
   removeMcpServer: (serverId: string) => void;
   upsertMessage: (message: Message) => void;
@@ -62,6 +83,8 @@ interface AppState {
   requestRunCancellation: (runId: string) => void;
   resolveRunCancellation: (runId: string) => void;
   upsertToolCall: (toolCall: ToolCall) => void;
+  upsertSubagentRun: (run: SubagentRun) => void;
+  upsertDocumentActivity: (activity: DocumentActivity) => void;
   applyRunEvent: (event: AppRunEvent) => void;
 }
 
@@ -187,9 +210,16 @@ export const useAppStore = create<AppState>((set) => ({
   activeRunIdByConversationId: {},
   pendingCancellationByRunId: {},
   toolCallsByRunId: {},
+  subagentRunsByConversationId: {},
+  documentActivitiesByConversationId: {},
   taskListByConversationId: {},
   approvalsByConversationId: {},
+  optionConfirmationsByConversationId: {},
+  optionConfirmationResultsByMessageId: {},
+  draftsByConversationId: {},
+  draftModelByConversationId: {},
   providers: [],
+  agents: [],
   mcpServers: [],
   mcpProfiles: [],
   setTheme: (theme) => {
@@ -202,6 +232,7 @@ export const useAppStore = create<AppState>((set) => ({
       return {
         ...conversationState,
         providers: payload.providers,
+        agents: payload.agents ?? state.agents,
         mcpServers: payload.mcpServers,
         mcpProfiles: payload.mcpProfiles,
         activeConversationId:
@@ -209,6 +240,32 @@ export const useAppStore = create<AppState>((set) => ({
       };
     }),
   setActiveConversation: (id) => set({ activeConversationId: id }),
+  setConversationDraft: (conversationId, draft) =>
+    set((state) => ({
+      draftsByConversationId: {
+        ...state.draftsByConversationId,
+        [conversationId]: draft,
+      },
+    })),
+  clearConversationDraft: (conversationId) =>
+    set((state) => {
+      if (!state.draftsByConversationId[conversationId]) return {};
+      const { [conversationId]: _removed, ...draftsByConversationId } = state.draftsByConversationId;
+      return { draftsByConversationId };
+    }),
+  setConversationDraftModel: (conversationId, modelValue) =>
+    set((state) => ({
+      draftModelByConversationId: {
+        ...state.draftModelByConversationId,
+        [conversationId]: modelValue,
+      },
+    })),
+  clearConversationDraftModel: (conversationId) =>
+    set((state) => {
+      if (!state.draftModelByConversationId[conversationId]) return {};
+      const { [conversationId]: _removed, ...draftModelByConversationId } = state.draftModelByConversationId;
+      return { draftModelByConversationId };
+    }),
   setMessages: (conversationId, messages) =>
     set((state) => mergeMessages(state, messages, conversationId)),
   upsertMessages: (messages) =>
@@ -238,6 +295,31 @@ export const useAppStore = create<AppState>((set) => ({
       }
       return { toolCallsByRunId };
     }),
+  setSubagentRuns: (conversationId, runs) =>
+    set((state) => ({
+      subagentRunsByConversationId: {
+        ...state.subagentRunsByConversationId,
+        [conversationId]: [...runs].sort((left, right) => Date.parse(left.createdAt) - Date.parse(right.createdAt)),
+      },
+    })),
+  setDocumentActivities: (conversationId, activities) =>
+    set((state) => ({
+      documentActivitiesByConversationId: {
+        ...state.documentActivitiesByConversationId,
+        [conversationId]: [...activities].sort(
+          (left, right) => Date.parse(left.createdAt) - Date.parse(right.createdAt),
+        ),
+      },
+    })),
+  setOptionConfirmations: (conversationId, confirmations) =>
+    set((state) => ({
+      optionConfirmationsByConversationId: {
+        ...state.optionConfirmationsByConversationId,
+        [conversationId]: [...confirmations].sort(
+          (left, right) => Date.parse(left.createdAt) - Date.parse(right.createdAt),
+        ),
+      },
+    })),
   setTaskList: (conversationId, taskList) =>
     set((state) => ({
       taskListByConversationId: {
@@ -262,7 +344,18 @@ export const useAppStore = create<AppState>((set) => ({
       const { [conversationId]: _removedMessageIds, ...messageIdsByConversationId } = state.messageIdsByConversationId;
       const { [conversationId]: _removedActiveRun, ...activeRunIdByConversationId } = state.activeRunIdByConversationId;
       const { [conversationId]: _removedTaskList, ...taskListByConversationId } = state.taskListByConversationId;
+      const { [conversationId]: _removedSubagents, ...subagentRunsByConversationId } = state.subagentRunsByConversationId;
+      const { [conversationId]: _removedDocumentActivities, ...documentActivitiesByConversationId } =
+        state.documentActivitiesByConversationId;
       const { [conversationId]: _removedApprovals, ...approvalsByConversationId } = state.approvalsByConversationId;
+      const { [conversationId]: _removedConfirmations, ...optionConfirmationsByConversationId } =
+        state.optionConfirmationsByConversationId;
+      const optionConfirmationResultsByMessageId = { ...state.optionConfirmationResultsByMessageId };
+      for (const messageId of removedIds) {
+        delete optionConfirmationResultsByMessageId[messageId];
+      }
+      const { [conversationId]: _removedDraft, ...draftsByConversationId } = state.draftsByConversationId;
+      const { [conversationId]: _removedDraftModel, ...draftModelByConversationId } = state.draftModelByConversationId;
       const conversations = state.conversations.filter((item) => item.id !== conversationId);
       return {
         ...buildConversationState(conversations),
@@ -270,7 +363,13 @@ export const useAppStore = create<AppState>((set) => ({
         messageIdsByConversationId,
         activeRunIdByConversationId,
         taskListByConversationId,
+        subagentRunsByConversationId,
+        documentActivitiesByConversationId,
         approvalsByConversationId,
+        optionConfirmationsByConversationId,
+        optionConfirmationResultsByMessageId,
+        draftsByConversationId,
+        draftModelByConversationId,
         activeConversationId:
           state.activeConversationId === conversationId
             ? firstRegularConversationId(conversations)
@@ -287,6 +386,17 @@ export const useAppStore = create<AppState>((set) => ({
         providers: state.providers.map((item, index) => (index === existingIndex ? provider : item)),
       };
     }),
+  upsertAgent: (agent) =>
+    set((state) => ({
+      agents: [
+        agent,
+        ...state.agents.filter((item) => item.id !== agent.id),
+      ].sort((left, right) => Number(right.builtIn) - Number(left.builtIn) || left.name.localeCompare(right.name)),
+    })),
+  removeAgent: (agentId) =>
+    set((state) => ({
+      agents: state.agents.filter((item) => item.id !== agentId),
+    })),
   upsertMcpServer: (server) =>
     set((state) => {
       const existingIndex = state.mcpServers.findIndex((item) => item.id === server.id);
@@ -362,6 +472,34 @@ export const useAppStore = create<AppState>((set) => ({
         : [...items, toolCall];
       return { toolCallsByRunId: { ...state.toolCallsByRunId, [toolCall.runId]: next } };
     }),
+  upsertSubagentRun: (run) =>
+    set((state) => {
+      const items = state.subagentRunsByConversationId[run.conversationId] ?? [];
+      const next = items.some((item) => item.id === run.id)
+        ? items.map((item) => (item.id === run.id ? run : item))
+        : [...items, run];
+      return {
+        subagentRunsByConversationId: {
+          ...state.subagentRunsByConversationId,
+          [run.conversationId]: next.sort((left, right) => Date.parse(left.createdAt) - Date.parse(right.createdAt)),
+        },
+      };
+    }),
+  upsertDocumentActivity: (activity) =>
+    set((state) => {
+      const conversationId = activity.conversationId;
+      if (!conversationId) return {};
+      const items = state.documentActivitiesByConversationId[conversationId] ?? [];
+      const next = items.some((item) => item.id === activity.id)
+        ? items.map((item) => (item.id === activity.id ? activity : item))
+        : [...items, activity];
+      return {
+        documentActivitiesByConversationId: {
+          ...state.documentActivitiesByConversationId,
+          [conversationId]: next.sort((left, right) => Date.parse(left.createdAt) - Date.parse(right.createdAt)),
+        },
+      };
+    }),
   applyRunEvent: (event) =>
     set((state) => {
       let nextState: Partial<AppState> = {};
@@ -412,6 +550,36 @@ export const useAppStore = create<AppState>((set) => ({
         };
       }
 
+      if (event.subagentRun) {
+        const subagentRunsByConversationId =
+          nextState.subagentRunsByConversationId ?? state.subagentRunsByConversationId;
+        const items = subagentRunsByConversationId[event.subagentRun.conversationId] ?? [];
+        const next = items.some((item) => item.id === event.subagentRun?.id)
+          ? items.map((item) => (item.id === event.subagentRun?.id ? event.subagentRun! : item))
+          : [...items, event.subagentRun];
+        nextState.subagentRunsByConversationId = {
+          ...subagentRunsByConversationId,
+          [event.subagentRun.conversationId]: next.sort(
+            (left, right) => Date.parse(left.createdAt) - Date.parse(right.createdAt),
+          ),
+        };
+      }
+
+      if (event.documentActivity?.conversationId) {
+        const documentActivitiesByConversationId =
+          nextState.documentActivitiesByConversationId ?? state.documentActivitiesByConversationId;
+        const items = documentActivitiesByConversationId[event.documentActivity.conversationId] ?? [];
+        const next = items.some((item) => item.id === event.documentActivity?.id)
+          ? items.map((item) => (item.id === event.documentActivity?.id ? event.documentActivity! : item))
+          : [...items, event.documentActivity];
+        nextState.documentActivitiesByConversationId = {
+          ...documentActivitiesByConversationId,
+          [event.documentActivity.conversationId]: next.sort(
+            (left, right) => Date.parse(left.createdAt) - Date.parse(right.createdAt),
+          ),
+        };
+      }
+
       if (event.eventType === "approval.requested" && event.approval) {
         const items = state.approvalsByConversationId[event.conversationId] ?? [];
         nextState.approvalsByConversationId = {
@@ -428,6 +596,37 @@ export const useAppStore = create<AppState>((set) => ({
         nextState.approvalsByConversationId = {
           ...state.approvalsByConversationId,
           [event.conversationId]: items.filter((item) => item.toolCallId !== event.toolCallId),
+        };
+      }
+
+      if (event.eventType === "option_confirmation.requested" && event.optionConfirmation) {
+        const items = state.optionConfirmationsByConversationId[event.conversationId] ?? [];
+        nextState.optionConfirmationsByConversationId = {
+          ...state.optionConfirmationsByConversationId,
+          [event.conversationId]: [
+            ...items.filter((item) => item.confirmationId !== event.optionConfirmation?.confirmationId),
+            event.optionConfirmation,
+          ].sort((left, right) => Date.parse(left.createdAt) - Date.parse(right.createdAt)),
+        };
+      }
+
+      if (event.eventType === "option_confirmation.resolved" && event.optionConfirmation) {
+        const items = state.optionConfirmationsByConversationId[event.conversationId] ?? [];
+        nextState.optionConfirmationsByConversationId = {
+          ...state.optionConfirmationsByConversationId,
+          [event.conversationId]: items.filter(
+            (item) => item.confirmationId !== event.optionConfirmation?.confirmationId,
+          ),
+        };
+        const resultItems = state.optionConfirmationResultsByMessageId[event.optionConfirmation.messageId] ?? [];
+        nextState.optionConfirmationResultsByMessageId = {
+          ...state.optionConfirmationResultsByMessageId,
+          [event.optionConfirmation.messageId]: [
+            ...resultItems.filter((item) => item.confirmationId !== event.optionConfirmation?.confirmationId),
+            event.optionConfirmation,
+          ].sort((left, right) =>
+            Date.parse(left.resolvedAt ?? left.createdAt) - Date.parse(right.resolvedAt ?? right.createdAt),
+          ),
         };
       }
 

@@ -10,16 +10,27 @@ import {
   Send,
   Sparkles,
   Wrench,
+  X,
 } from "lucide-react";
+import { AgentMentionMenu } from "./components/AgentMentionMenu";
 import { Button } from "./components/Button";
 import { ChatViewport } from "./components/ChatViewport";
+import { MessageActions } from "./components/MessageActions";
 import { MessageBubble } from "./components/MessageBubble";
 import { Select } from "./components/Select";
 import { cn } from "./lib/cn";
+import {
+  applyAgentMention,
+  filterAgentMentionOptions,
+  getAgentMentionQuery,
+  removeActiveAgentMention,
+  resolveMentionedAgent,
+  stripFirstAgentMention,
+} from "./lib/agentMentions";
 import { useAppStore } from "./lib/store";
 import { subscribeBufferedRunEvents } from "./lib/runEventBuffer";
 import { commands, subscribeAppUiEvents } from "./lib/tauri";
-import type { Conversation, ToolCall } from "./lib/types";
+import type { AgentDefinition, Conversation, Message, ToolCall } from "./lib/types";
 
 function beginWindowDrag(event: React.MouseEvent<HTMLElement>) {
   if (event.button !== 0) return;
@@ -30,6 +41,10 @@ function beginWindowDrag(event: React.MouseEvent<HTMLElement>) {
 function sortQuickConversations(items: Conversation[]) {
   return [...items].sort((left, right) => Date.parse(right.createdAt) - Date.parse(left.createdAt));
 }
+
+const EMPTY_MESSAGE_IDS: string[] = [];
+const EMPTY_TOOL_CALLS: ToolCall[] = [];
+const QUICK_NEW_CHAT_DRAFT_ID = "__quick_new_chat__";
 
 function ToolCallGroup({ calls }: { calls: ToolCall[] }) {
   const [expanded, setExpanded] = useState<Record<string, boolean>>({});
@@ -78,25 +93,81 @@ function ToolCallGroup({ calls }: { calls: ToolCall[] }) {
   );
 }
 
-const QuickMessageBlock = memo(function QuickMessageBlock({ messageId }: { messageId: string }) {
-  const message = useAppStore((state) => state.messagesById[messageId]);
+const QuickMessageBlock = memo(function QuickMessageBlock({
+  messageId,
+  messageIds,
+  actionsDisabled,
+  onRetry,
+}: {
+  messageId: string;
+  messageIds: string[];
+  actionsDisabled?: boolean;
+  onRetry: (message: Message) => void | Promise<void>;
+}) {
+  const messageData = useAppStore(
+    useShallow((state) => {
+      const message = state.messagesById[messageId];
+      if (!message) return undefined;
+      return {
+        message,
+        messagesById: state.messagesById,
+        run: message.runId ? state.runsById[message.runId] : undefined,
+      };
+    }),
+  );
+  const message = messageData?.message;
   const calls = useAppStore(
     useShallow((state) =>
       message?.runId
-        ? (state.toolCallsByRunId[message.runId] ?? []).filter((call) => call.messageId === message.id)
-        : [],
+        ? (state.toolCallsByRunId[message.runId] ?? EMPTY_TOOL_CALLS).filter((call) => call.messageId === message.id)
+        : EMPTY_TOOL_CALLS,
     ),
   );
 
-  if (!message) return null;
+  if (!message || !messageData) return null;
+
+  const canShowActions = canShowQuickMessageActions(
+    message,
+    messageIds.indexOf(messageId),
+    messageIds,
+    messageData.messagesById,
+    messageData.run?.status,
+  );
 
   return (
-    <div className="space-y-2">
+    <div className="space-y-1">
       <MessageBubble message={message} />
+      {canShowActions && (
+        <MessageActions
+          message={message}
+          actions={["copy", "retry"]}
+          disabled={actionsDisabled}
+          onRetry={onRetry}
+        />
+      )}
       {message.role === "assistant" && calls.length > 0 && <ToolCallGroup calls={calls} />}
     </div>
   );
 });
+
+function canShowQuickMessageActions(
+  message: Message,
+  messageIndex: number,
+  messageIds: string[],
+  messagesById: Record<string, Message>,
+  runStatus?: string,
+) {
+  if (message.role === "system" || message.role === "internal") return false;
+  if (message.role !== "assistant") return true;
+  if (!message.runId) return true;
+  if (runStatus === "running" || runStatus === "waitingApproval") return false;
+  for (let index = messageIndex + 1; index < messageIds.length; index += 1) {
+    const next = messagesById[messageIds[index]];
+    if (!next || next.runId !== message.runId) continue;
+    if (next.role === "assistant") return false;
+  }
+  return true;
+}
 
 function QuickEmptyState({ onStart }: { onStart: (value: string) => void }) {
   return (
@@ -106,7 +177,7 @@ function QuickEmptyState({ onStart }: { onStart: (value: string) => void }) {
           <Sparkles className="size-5" />
         </div>
         <div className="space-y-1.5">
-          <p className="text-sm font-semibold">Quick Chat</p>
+          <p className="text-sm font-semibold">快捷会话</p>
           <p className="text-xs leading-5 text-muted-foreground">
             默认关闭 MCP，适合快速问答、临时草稿和低打断场景。
           </p>
@@ -132,12 +203,17 @@ export function QuickPanelApp() {
   const theme = useAppStore((state) => state.theme);
   const conversations = useAppStore((state) => state.conversations);
   const providers = useAppStore((state) => state.providers);
+  const agents = useAppStore((state) => state.agents);
   const runsById = useAppStore((state) => state.runsById);
   const activeRunIdByConversationId = useAppStore((state) => state.activeRunIdByConversationId);
   const pendingCancellationByRunId = useAppStore((state) => state.pendingCancellationByRunId);
   const hydrate = useAppStore((state) => state.hydrate);
   const setTheme = useAppStore((state) => state.setTheme);
   const setActiveConversation = useAppStore((state) => state.setActiveConversation);
+  const setConversationDraft = useAppStore((state) => state.setConversationDraft);
+  const clearConversationDraft = useAppStore((state) => state.clearConversationDraft);
+  const setConversationDraftModel = useAppStore((state) => state.setConversationDraftModel);
+  const clearConversationDraftModel = useAppStore((state) => state.clearConversationDraftModel);
   const setMessages = useAppStore((state) => state.setMessages);
   const upsertMessages = useAppStore((state) => state.upsertMessages);
   const setRuns = useAppStore((state) => state.setRuns);
@@ -150,12 +226,13 @@ export function QuickPanelApp() {
   const appendDeltaBatch = useAppStore((state) => state.appendDeltaBatch);
   const applyRunEvent = useAppStore((state) => state.applyRunEvent);
 
-  const [draft, setDraft] = useState("");
   const [activeConvId, setActiveConvId] = useState<string | undefined>();
-  const [selectedModelValue, setSelectedModelValue] = useState("");
-  const [quickPanelMcpEnabled, setQuickPanelMcpEnabled] = useState(false);
   const [forceScrollKey, setForceScrollKey] = useState(0);
+  const [agentMentionIndex, setAgentMentionIndex] = useState(0);
+  const [agentMentionMenuOpen, setAgentMentionMenuOpen] = useState(false);
+  const [activeDraftAgentId, setActiveDraftAgentId] = useState<string | undefined>();
   const inputRef = useRef<HTMLTextAreaElement | null>(null);
+  const agentMentionContainerRef = useRef<HTMLDivElement | null>(null);
   const isComposingNewChatRef = useRef(false);
 
   useEffect(() => {
@@ -166,20 +243,21 @@ export function QuickPanelApp() {
     isComposingNewChatRef.current = false;
     setActiveConvId(conversation.id);
     setActiveConversation(conversation.id);
-    setQuickPanelMcpEnabled(conversation.quickPanelMcpEnabled ?? false);
-    setSelectedModelValue(`${conversation.providerId}:${conversation.modelId}`);
+    setConversationDraftModel(conversation.id, `${conversation.providerId}:${conversation.modelId}`);
   };
 
   const bootstrap = useQuery({
     queryKey: ["quick-panel-bootstrap"],
     queryFn: async () => {
-      const [providersData, conversationsData, serversData] = await Promise.all([
+      const [providersData, conversationsData, serversData, agentsData] = await Promise.all([
         commands.listProviders(),
         commands.listConversations(),
         commands.listMcpServers(),
+        commands.listAgents(),
       ]);
       return {
         providers: providersData,
+        agents: agentsData,
         conversations: conversationsData,
         mcpServers: serversData,
         mcpProfiles: [],
@@ -241,7 +319,7 @@ export function QuickPanelApp() {
   }, [activeConvId, removeConversation, setTheme, upsertConversation]);
 
   const activeMessageIds = useAppStore(
-    useShallow((state) => (activeConvId ? (state.messageIdsByConversationId[activeConvId] ?? []) : [])),
+    useShallow((state) => (activeConvId ? (state.messageIdsByConversationId[activeConvId] ?? EMPTY_MESSAGE_IDS) : EMPTY_MESSAGE_IDS)),
   );
   const hasLoadedActiveMessages = useAppStore((state) =>
     activeConvId ? Object.prototype.hasOwnProperty.call(state.messageIdsByConversationId, activeConvId) : false,
@@ -279,9 +357,65 @@ export function QuickPanelApp() {
     [enabledProviders],
   );
 
+  const draftConversationId = activeConvId ?? QUICK_NEW_CHAT_DRAFT_ID;
+  const draft = useAppStore((state) => state.draftsByConversationId[draftConversationId] ?? "");
+  const selectedModelValue = useAppStore((state) => state.draftModelByConversationId[draftConversationId] ?? "");
   const selectedModelOption = modelOptions.find((option) => option.value === selectedModelValue) ?? modelOptions[0];
   const selectedModelId = selectedModelOption?.model ?? "";
-  const canSend = draft.trim().length > 0 && !isStreaming && selectedModelId.length > 0;
+  const setDraft = (value: string | ((current: string) => string), conversationId = draftConversationId) => {
+    const current = useAppStore.getState().draftsByConversationId[conversationId] ?? "";
+    setConversationDraft(conversationId, typeof value === "function" ? value(current) : value);
+  };
+  const selectedDraftAgent = useMemo(
+    () => agents.find((agent) => agent.id === activeDraftAgentId && agent.enabled) ?? resolveMentionedAgent(draft, agents),
+    [activeDraftAgentId, agents, draft],
+  );
+  const agentMentionOptions = useMemo(() => filterAgentMentionOptions(draft, agents), [agents, draft]);
+  const visibleAgentMentionOptions = agentMentionMenuOpen ? agentMentionOptions : [];
+  const canSend = stripFirstAgentMention(draft, agents).trim().length > 0 && !isStreaming && selectedModelId.length > 0;
+
+  useEffect(() => {
+    setAgentMentionIndex(0);
+  }, [draft]);
+  useEffect(() => {
+    const handlePointerDown = (event: PointerEvent) => {
+      if (!agentMentionContainerRef.current?.contains(event.target as Node)) {
+        setAgentMentionMenuOpen(false);
+      }
+    };
+    document.addEventListener("pointerdown", handlePointerDown);
+    return () => document.removeEventListener("pointerdown", handlePointerDown);
+  }, []);
+
+  const handleSelectDraftAgent = (agent: AgentDefinition) => {
+    setDraft((value) => removeActiveAgentMention(applyAgentMention(value, agent), agent));
+    setActiveDraftAgentId(agent.id);
+    setAgentMentionIndex(0);
+    setAgentMentionMenuOpen(false);
+    inputRef.current?.focus();
+  };
+  const handleClearDraftAgent = () => {
+    if (!selectedDraftAgent) return;
+    setDraft((value) => removeActiveAgentMention(value, selectedDraftAgent));
+    setActiveDraftAgentId(undefined);
+  };
+  const refreshQuickConversation = async (conversationId: string) => {
+    const [messages, runs, toolCalls] = await Promise.all([
+      commands.listMessages(conversationId),
+      commands.listRuns(conversationId),
+      commands.listToolCalls(conversationId),
+    ]);
+    setMessages(conversationId, messages);
+    setRuns(conversationId, runs);
+    setToolCalls(conversationId, toolCalls);
+  };
+  const handleRetryMessage = async (message: Message) => {
+    const result = await commands.retryMessage(message.conversationId, message.id);
+    upsertRun(result.run);
+    upsertMessages([result.userMessage, result.assistantMessage]);
+    await refreshQuickConversation(message.conversationId);
+    setForceScrollKey((value) => value + 1);
+  };
 
   useEffect(() => {
     const node = inputRef.current;
@@ -292,8 +426,8 @@ export function QuickPanelApp() {
 
   useEffect(() => {
     if (selectedModelValue || !modelOptions[0]) return;
-    setSelectedModelValue(modelOptions[0].value);
-  }, [modelOptions, selectedModelValue]);
+    setConversationDraftModel(draftConversationId, modelOptions[0].value);
+  }, [draftConversationId, modelOptions, selectedModelValue, setConversationDraftModel]);
 
   useEffect(() => {
     if (!activeConvId) return;
@@ -317,12 +451,9 @@ export function QuickPanelApp() {
       useAppStore.getState().conversationsById[activeConvId];
     if (!activeConversation || activeConversation.quickPanelMcpEnabled === undefined) {
       setActiveConvId(undefined);
-      setQuickPanelMcpEnabled(false);
-      setSelectedModelValue(modelOptions[0]?.value ?? "");
       return;
     }
-    setQuickPanelMcpEnabled(activeConversation.quickPanelMcpEnabled ?? false);
-    setSelectedModelValue(`${activeConversation.providerId}:${activeConversation.modelId}`);
+    setConversationDraftModel(activeConversation.id, `${activeConversation.providerId}:${activeConversation.modelId}`);
   }, [activeConvId, modelOptions, quickConversations]);
 
   const persistQuickConversation = async (payload: Partial<Conversation> & { id: string }) => {
@@ -340,7 +471,7 @@ export function QuickPanelApp() {
           title: "新会话",
           providerId: provider?.id,
           modelId: selectedModelId,
-          quickPanelMcpEnabled: quickPanelMcpEnabled,
+          quickPanelMcpEnabled: false,
         });
         upsertConversation(conversation);
         isComposingNewChatRef.current = false;
@@ -348,13 +479,30 @@ export function QuickPanelApp() {
         setActiveConversation(conversation.id);
         setMessages(conversation.id, []);
         conversationId = conversation.id;
+      } else {
+        const activeConversation =
+          quickConversations.find((conversation) => conversation.id === conversationId) ??
+          useAppStore.getState().conversationsById[conversationId];
+        if (activeConversation?.quickPanelMcpEnabled) {
+          await persistQuickConversation({
+            id: conversationId,
+            quickPanelMcpEnabled: false,
+          });
+        }
       }
-      return commands.startRun({ conversationId, content });
+      return commands.startRun({
+        conversationId,
+        content: stripFirstAgentMention(content, agents),
+        agentId: selectedDraftAgent?.id,
+      });
     },
     onSuccess: ({ run, userMessage, assistantMessage }) => {
       upsertRun(run);
       upsertMessages([userMessage, assistantMessage]);
-      setDraft("");
+      clearConversationDraft(userMessage.conversationId);
+      clearConversationDraft(QUICK_NEW_CHAT_DRAFT_ID);
+      clearConversationDraftModel(QUICK_NEW_CHAT_DRAFT_ID);
+      setActiveDraftAgentId(undefined);
       setForceScrollKey((value) => value + 1);
     },
   });
@@ -407,30 +555,17 @@ export function QuickPanelApp() {
   const handleNewChat = () => {
     isComposingNewChatRef.current = true;
     setActiveConvId(undefined);
-    setDraft("");
-    setQuickPanelMcpEnabled(false);
-    setSelectedModelValue(modelOptions[0]?.value ?? "");
     inputRef.current?.focus();
   };
 
   const handleModelChange = (value: string) => {
-    setSelectedModelValue(value);
+    setConversationDraftModel(draftConversationId, value);
     const option = modelOptions.find((item) => item.value === value);
     if (!option || !activeConvId) return;
     void persistQuickConversation({
       id: activeConvId,
       providerId: option.providerId,
       modelId: option.model,
-    });
-  };
-
-  const handleToggleQuickMcp = () => {
-    const next = !quickPanelMcpEnabled;
-    setQuickPanelMcpEnabled(next);
-    if (!activeConvId) return;
-    void persistQuickConversation({
-      id: activeConvId,
-      quickPanelMcpEnabled: next,
     });
   };
 
@@ -447,30 +582,10 @@ export function QuickPanelApp() {
           onMouseDown={beginWindowDrag}
         >
           <div className="pointer-events-none min-w-0 truncate text-[15px] font-semibold leading-none text-muted-foreground">
-            Quick Chat
+            快捷会话
           </div>
 
           <div className="ml-auto flex items-center gap-1.5" onMouseDown={(event) => event.stopPropagation()}>
-            <button
-              type="button"
-              onClick={handleToggleQuickMcp}
-              className={cn(
-                "inline-flex h-8 items-center gap-1.5 rounded-full border px-3 text-[11px] font-semibold transition",
-                quickPanelMcpEnabled
-                  ? "border-accent/40 bg-accent/14 text-accent"
-                  : "border-border/65 bg-panel-strong text-muted-foreground hover:text-foreground",
-              )}
-              title={quickPanelMcpEnabled ? "MCP 已开启" : "MCP 已关闭"}
-            >
-              <span
-                className={cn(
-                  "size-1.5 rounded-full",
-                  quickPanelMcpEnabled ? "bg-accent" : "bg-muted-foreground/55",
-                )}
-              />
-              {quickPanelMcpEnabled ? "MCP On" : "MCP Off"}
-            </button>
-
             <Button
               size="icon"
               variant="ghost"
@@ -499,27 +614,88 @@ export function QuickPanelApp() {
           contentClassName="p-4"
           downButtonSize="compact"
           forceScrollKey={forceScrollKey}
-          renderItem={(messageId) => <QuickMessageBlock key={messageId} messageId={messageId} />}
+          renderItem={(messageId) => (
+            <QuickMessageBlock
+              key={messageId}
+              messageId={messageId}
+              messageIds={activeMessageIds}
+              actionsDisabled={isStreaming}
+              onRetry={handleRetryMessage}
+            />
+          )}
         />
 
         <footer className="border-t border-border/40 bg-background/70 p-4">
-          <div className="rounded-xl border border-border/65 bg-panel-strong/92 px-3 py-2.5 shadow-sm transition focus-within:shadow-glow">
+          <div ref={agentMentionContainerRef} className="relative rounded-xl border border-border/65 bg-panel-strong/92 px-3 py-2.5 shadow-sm transition focus-within:shadow-glow">
+            <AgentMentionMenu
+              agents={visibleAgentMentionOptions}
+              activeIndex={agentMentionIndex}
+              onSelect={handleSelectDraftAgent}
+            />
             <textarea
               ref={inputRef}
               value={draft}
-              onChange={(event) => setDraft(event.target.value)}
+              onFocus={() => setAgentMentionMenuOpen(getAgentMentionQuery(draft) !== undefined)}
+              onChange={(event) => {
+                setDraft(event.target.value);
+                setAgentMentionMenuOpen(getAgentMentionQuery(event.target.value) !== undefined);
+              }}
               onKeyDown={(event) => {
+                if (visibleAgentMentionOptions.length > 0) {
+                  if (event.key === "ArrowDown") {
+                    event.preventDefault();
+                    setAgentMentionIndex((index) => (index + 1) % visibleAgentMentionOptions.length);
+                    return;
+                  }
+                  if (event.key === "ArrowUp") {
+                    event.preventDefault();
+                    setAgentMentionIndex((index) => (index - 1 + visibleAgentMentionOptions.length) % visibleAgentMentionOptions.length);
+                    return;
+                  }
+                  if (event.key === "Enter" || event.key === "Tab") {
+                    event.preventDefault();
+                    handleSelectDraftAgent(visibleAgentMentionOptions[agentMentionIndex] ?? visibleAgentMentionOptions[0]);
+                    return;
+                  }
+                  if (event.key === "Escape") {
+                    event.preventDefault();
+                    setAgentMentionMenuOpen(false);
+                    setDraft((value) => value.replace(/(^|\s)@[a-zA-Z0-9_-]*$/, "$1"));
+                    return;
+                  }
+                }
                 if (event.key === "Enter" && !event.shiftKey && !event.nativeEvent.isComposing && canSend) {
                   event.preventDefault();
                   startChat.mutate(draft.trim());
                 }
               }}
               rows={1}
-              placeholder="Ask anything..."
+              placeholder="输入问题、草稿或指令..."
               className="max-h-[96px] min-h-[34px] w-full resize-none overflow-y-auto bg-transparent px-1 py-0.5 text-[13px] outline-none placeholder:text-muted-foreground"
             />
-
-            <div className="mt-1.5 flex items-center justify-end gap-2 border-t border-border/35 pt-2">
+            <div
+              className="mt-1.5 flex items-center justify-between gap-2 border-t border-border/35 pt-2"
+              onMouseDown={(event) => event.preventDefault()}
+            >
+              <div className="min-w-0">
+                {selectedDraftAgent && (
+                  <span className="inline-flex h-8 max-w-[180px] items-center gap-1.5 rounded-full border border-accent/35 bg-accent/10 pl-2.5 pr-1.5 text-[10px] font-medium text-accent">
+                    <span className="truncate">@{selectedDraftAgent.slug}</span>
+                    <span className="truncate text-accent/70">{selectedDraftAgent.name}</span>
+                    <button
+                      type="button"
+                      className="grid size-5 shrink-0 place-items-center rounded-full text-accent/70 transition hover:bg-accent/15 hover:text-accent"
+                      onClick={handleClearDraftAgent}
+                      onMouseDown={(event) => event.preventDefault()}
+                      aria-label="清除当前智能体"
+                      title="清除当前智能体"
+                    >
+                      <X className="size-3" />
+                    </button>
+                  </span>
+                )}
+              </div>
+              <div className="flex shrink-0 items-center gap-2">
               <Select
                 className="h-8 w-[200px] rounded-xl bg-background/70 text-[11px]"
                 value={selectedModelValue}
@@ -539,7 +715,7 @@ export function QuickPanelApp() {
                   onClick={() => handleStopChat(currentRunId)}
                 >
                   <CircleStop className="size-3.5" />
-                  {isStopping ? "Stopping..." : "Stop"}
+                  {isStopping ? "正在停止..." : "停止"}
                 </Button>
               ) : (
                 <Button
@@ -550,9 +726,10 @@ export function QuickPanelApp() {
                   onClick={() => startChat.mutate(draft.trim())}
                 >
                   <Send className="size-3.5" />
-                  Send
+                  发送
                 </Button>
               )}
+              </div>
             </div>
           </div>
         </footer>
