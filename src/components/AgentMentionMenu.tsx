@@ -30,8 +30,8 @@ export function AgentMentionMenu({
         >
           <Bot className="size-4 shrink-0" />
           <div className="min-w-0 flex-1">
-            <div className="truncate text-sm font-medium">@{agent.slug}</div>
-            <div className="truncate text-[11px] text-muted-foreground">{agent.name}</div>
+            <div className="truncate text-sm font-medium">@{agent.name}</div>
+            {agent.description && <div className="truncate text-[11px] text-muted-foreground">{agent.description}</div>}
           </div>
           {index === activeIndex && <Check className="size-4 shrink-0 text-accent" />}
         </button>

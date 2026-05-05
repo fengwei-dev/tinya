@@ -32,6 +32,10 @@ import { subscribeBufferedRunEvents } from "./lib/runEventBuffer";
 import { commands, subscribeAppUiEvents } from "./lib/tauri";
 import type { AgentDefinition, Conversation, Message, ToolCall } from "./lib/types";
 
+function providerModelEnabled(provider: { modelStates?: Record<string, boolean>; modelConfigs?: Record<string, { enabled: boolean }> }, modelId: string) {
+  return provider.modelConfigs?.[modelId]?.enabled ?? provider.modelStates?.[modelId] ?? true;
+}
+
 function beginWindowDrag(event: React.MouseEvent<HTMLElement>) {
   if (event.button !== 0) return;
   event.preventDefault();
@@ -299,6 +303,12 @@ export function QuickPanelApp() {
       onFocusQuickPanel: () => inputRef.current?.focus(),
       onThemeChanged: (nextTheme) => setTheme(nextTheme),
       onConversationUpserted: (conversation) => upsertConversation(conversation),
+      onConversationSnapshot: (snapshot) => {
+        upsertConversation(snapshot.conversation);
+        setMessages(snapshot.conversation.id, snapshot.messages);
+        setRuns(snapshot.conversation.id, snapshot.runs);
+        setToolCalls(snapshot.conversation.id, snapshot.toolCalls);
+      },
       onConversationDeleted: (conversationId) => {
         removeConversation(conversationId);
         if (activeConvId === conversationId) {
@@ -316,7 +326,7 @@ export function QuickPanelApp() {
       cancelled = true;
       unsubscribe?.();
     };
-  }, [activeConvId, removeConversation, setTheme, upsertConversation]);
+  }, [activeConvId, removeConversation, setMessages, setRuns, setTheme, setToolCalls, upsertConversation]);
 
   const activeMessageIds = useAppStore(
     useShallow((state) => (activeConvId ? (state.messageIdsByConversationId[activeConvId] ?? EMPTY_MESSAGE_IDS) : EMPTY_MESSAGE_IDS)),
@@ -345,7 +355,7 @@ export function QuickPanelApp() {
     () =>
       enabledProviders.flatMap((provider) =>
         (provider.modelIds?.length ? provider.modelIds : [provider.defaultModel])
-          .filter((model) => provider.modelStates?.[model] ?? true)
+          .filter((model) => providerModelEnabled(provider, model))
           .map((model) => ({
             label: model,
             value: `${provider.id}:${model}`,
@@ -660,7 +670,7 @@ export function QuickPanelApp() {
                   if (event.key === "Escape") {
                     event.preventDefault();
                     setAgentMentionMenuOpen(false);
-                    setDraft((value) => value.replace(/(^|\s)@[a-zA-Z0-9_-]*$/, "$1"));
+                    setDraft((value) => value.replace(/(^|\s)@([^\s@]*)$/u, "$1"));
                     return;
                   }
                 }
@@ -680,8 +690,7 @@ export function QuickPanelApp() {
               <div className="min-w-0">
                 {selectedDraftAgent && (
                   <span className="inline-flex h-8 max-w-[180px] items-center gap-1.5 rounded-full border border-accent/35 bg-accent/10 pl-2.5 pr-1.5 text-[10px] font-medium text-accent">
-                    <span className="truncate">@{selectedDraftAgent.slug}</span>
-                    <span className="truncate text-accent/70">{selectedDraftAgent.name}</span>
+                    <span className="truncate">@{selectedDraftAgent.name}</span>
                     <button
                       type="button"
                       className="grid size-5 shrink-0 place-items-center rounded-full text-accent/70 transition hover:bg-accent/15 hover:text-accent"

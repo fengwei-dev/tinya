@@ -6,6 +6,7 @@ import type {
   ChatRun,
   Conversation,
   ConversationSnapshot,
+  ConversationUsageSummary,
   DocumentActivity,
   DocumentCollection,
   LibraryDocument,
@@ -13,8 +14,13 @@ import type {
   McpServerConfig,
   Message,
   OptionConfirmationEvent,
+  OpenRouterCatalogRefreshResult,
   ProviderConfig,
   ProviderConfigPayload,
+  SystemConfig,
+  SystemRuntimeParamMeta,
+  AiAssistGeneratePayload,
+  AiAssistGenerateResult,
   TaskList,
   TraceNode,
   TraceSearchResult,
@@ -25,7 +31,19 @@ import type {
 export const commands = {
   listProviders: () => invoke<ProviderConfig[]>("provider_list_configs"),
   saveProvider: (payload: ProviderConfigPayload) => invoke<ProviderConfig>("provider_save_config", { payload }),
+  matchProviderModelConfigs: (payload: ProviderConfigPayload) =>
+    invoke<ProviderConfig>("provider_match_model_configs", { payload }),
   validateProvider: (providerId: string) => invoke<string>("provider_validate_config", { providerId }),
+  refreshOpenRouterCatalog: () => invoke<OpenRouterCatalogRefreshResult>("openrouter_catalog_refresh"),
+  resetProviderModelOpenRouterDefaults: (providerId: string, modelId: string) =>
+    invoke<ProviderConfig>("provider_reset_model_openrouter_defaults", { providerId, modelId }),
+  getConversationUsageSummary: (conversationId: string) =>
+    invoke<ConversationUsageSummary>("conversation_usage_summary", { conversationId }),
+  getSystemConfig: () => invoke<SystemConfig>("system_config_get"),
+  getSystemConfigMeta: () => invoke<SystemRuntimeParamMeta[]>("system_config_meta"),
+  saveSystemConfig: (payload: SystemConfig) => invoke<SystemConfig>("system_config_save", { payload }),
+  aiAssistGenerate: (payload: AiAssistGeneratePayload) =>
+    invoke<AiAssistGenerateResult>("ai_assist_generate", { payload }),
   listAgents: () => invoke<AgentDefinition[]>("agent_list"),
   saveAgent: (payload: AgentDefinition) => invoke<AgentDefinition>("agent_save", { payload }),
   deleteAgent: (agentId: string) => invoke<void>("agent_delete", { agentId }),
@@ -59,7 +77,7 @@ export const commands = {
     id?: string;
     collectionId: string;
     title: string;
-    content: string;
+    content?: string;
     summary?: string;
   }) => invoke<LibraryDocument>("document_save", { payload }),
   importDocument: (payload: { collectionId: string; path: string; title?: string; summary?: string }) =>
@@ -109,6 +127,7 @@ export function subscribeAppUiEvents(handlers: {
   onFocusQuickPanel?: () => void;
   onThemeChanged?: (theme: "light" | "dark") => void;
   onConversationUpserted?: (conversation: Conversation) => void;
+  onConversationSnapshot?: (snapshot: ConversationSnapshot) => void;
   onConversationDeleted?: (conversationId: string) => void;
 }) {
   return Promise.all([
@@ -122,6 +141,9 @@ export function subscribeAppUiEvents(handlers: {
     ),
     listen<Conversation>("app://conversation-upserted", (event) =>
       handlers.onConversationUpserted?.(event.payload),
+    ),
+    listen<ConversationSnapshot>("app://conversation-snapshot", (event) =>
+      handlers.onConversationSnapshot?.(event.payload),
     ),
     listen<{ conversationId: string }>("app://conversation-deleted", (event) =>
       handlers.onConversationDeleted?.(event.payload.conversationId),

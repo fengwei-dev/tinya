@@ -56,6 +56,8 @@ struct ProviderConfig {
     model_ids: Vec<String>,
     #[serde(default)]
     model_states: HashMap<String, bool>,
+    #[serde(default)]
+    model_configs: HashMap<String, ProviderModelConfig>,
     enabled: bool,
     secret_ref: String,
     #[serde(default)]
@@ -74,9 +76,247 @@ struct ProviderConfigPayload {
     model_ids: Vec<String>,
     #[serde(default)]
     model_states: HashMap<String, bool>,
+    #[serde(default)]
+    model_configs: HashMap<String, ProviderModelConfig>,
     enabled: bool,
     secret_ref: String,
     api_key: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ProviderModelConfig {
+    #[serde(default = "default_true")]
+    enabled: bool,
+    #[serde(default = "default_model_mode")]
+    default_mode: String,
+    #[serde(default = "default_true")]
+    normal_enabled: bool,
+    #[serde(default)]
+    thinking_enabled: bool,
+    #[serde(default)]
+    context_length: Option<u32>,
+    #[serde(default)]
+    max_completion_tokens: Option<u32>,
+    #[serde(default = "default_reserved_output_tokens")]
+    reserved_output_tokens: u32,
+    #[serde(default = "default_reserved_compression_tokens")]
+    reserved_compression_tokens: u32,
+    #[serde(default)]
+    pricing: ModelPricing,
+    #[serde(default = "default_pricing_source")]
+    pricing_source: String,
+    #[serde(default)]
+    catalog_matched_model_id: Option<String>,
+    #[serde(default)]
+    catalog_match_status: Option<String>,
+    #[serde(default)]
+    normal: ProviderModelParams,
+    #[serde(default)]
+    thinking: ProviderModelParams,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ModelPricing {
+    input: Option<f64>,
+    output: Option<f64>,
+    cache_read: Option<f64>,
+    cache_write: Option<f64>,
+    reasoning: Option<f64>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ProviderModelParams {
+    temperature: Option<f32>,
+    top_p: Option<f32>,
+    max_tokens: Option<u32>,
+    disable_thinking: Option<bool>,
+}
+
+#[derive(Debug, Clone)]
+struct ResolvedModelParams {
+    temperature: f32,
+    top_p: Option<f32>,
+    max_tokens: Option<u32>,
+    disable_thinking: bool,
+}
+
+#[derive(Debug, Clone)]
+struct ResolvedModelCapabilities {
+    context_length: u32,
+    max_completion_tokens: Option<u32>,
+    reserved_output_tokens: u32,
+    reserved_compression_tokens: u32,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct OpenRouterCatalogModel {
+    id: String,
+    name: Option<String>,
+    context_length: Option<u32>,
+    max_completion_tokens: Option<u32>,
+    pricing: ModelPricing,
+    fetched_at: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct OpenRouterCatalogRefreshResult {
+    fetched_at: String,
+    model_count: usize,
+    matched_count: usize,
+    conflict_count: usize,
+    providers: Vec<ProviderConfig>,
+}
+
+#[derive(Debug, Clone, Default, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct UsageEvent {
+    id: String,
+    run_id: String,
+    conversation_id: String,
+    message_id: Option<String>,
+    provider_id: String,
+    model_id: String,
+    input_tokens: Option<u64>,
+    output_tokens: Option<u64>,
+    total_tokens: Option<u64>,
+    reasoning_tokens: Option<u64>,
+    cache_read_tokens: Option<u64>,
+    cache_write_tokens: Option<u64>,
+    #[serde(skip_serializing)]
+    cost_usd: Option<f64>,
+    missing_usage: bool,
+    created_at: String,
+}
+
+#[derive(Debug, Clone, Default, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct ConversationUsageSummary {
+    conversation_id: String,
+    event_count: u64,
+    missing_usage_count: u64,
+    input_tokens: u64,
+    output_tokens: u64,
+    total_tokens: u64,
+    reasoning_tokens: u64,
+    cache_read_tokens: u64,
+    cache_write_tokens: u64,
+    latest_input_tokens: Option<u64>,
+    latest_total_tokens: Option<u64>,
+    latest_created_at: Option<String>,
+}
+
+fn default_true() -> bool {
+    true
+}
+
+fn default_model_mode() -> String {
+    "normal".into()
+}
+
+fn default_reserved_output_tokens() -> u32 {
+    4096
+}
+
+fn default_reserved_compression_tokens() -> u32 {
+    2048
+}
+
+fn default_pricing_source() -> String {
+    "manual".into()
+}
+
+fn default_model_config_from_enabled(enabled: bool) -> ProviderModelConfig {
+    ProviderModelConfig {
+        enabled,
+        default_mode: "normal".into(),
+        normal_enabled: true,
+        thinking_enabled: false,
+        context_length: None,
+        max_completion_tokens: None,
+        reserved_output_tokens: default_reserved_output_tokens(),
+        reserved_compression_tokens: default_reserved_compression_tokens(),
+        pricing: ModelPricing::default(),
+        pricing_source: default_pricing_source(),
+        catalog_matched_model_id: None,
+        catalog_match_status: None,
+        normal: ProviderModelParams::default(),
+        thinking: ProviderModelParams {
+            disable_thinking: Some(false),
+            ..ProviderModelParams::default()
+        },
+    }
+}
+
+fn normalize_provider_config(mut provider: ProviderConfig) -> ProviderConfig {
+    if provider.model_ids.is_empty() && !provider.default_model.trim().is_empty() {
+        provider.model_ids = vec![provider.default_model.clone()];
+    }
+    if provider.default_model.trim().is_empty() {
+        provider.default_model = provider.model_ids.first().cloned().unwrap_or_default();
+    }
+    let model_ids = provider.model_ids.clone();
+    provider.model_states = model_ids
+        .iter()
+        .map(|model_id| {
+            let enabled = provider
+                .model_configs
+                .get(model_id)
+                .map(|config| config.enabled)
+                .or_else(|| provider.model_states.get(model_id).copied())
+                .unwrap_or(true);
+            (model_id.clone(), enabled)
+        })
+        .collect();
+    provider.model_configs = model_ids
+        .iter()
+        .map(|model_id| {
+            let mut config = provider
+                .model_configs
+                .get(model_id)
+                .cloned()
+                .unwrap_or_else(|| {
+                    default_model_config_from_enabled(
+                        provider.model_states.get(model_id).copied().unwrap_or(true),
+                    )
+                });
+            if config.default_mode != "thinking" {
+                config.default_mode = "normal".into();
+            }
+            if !config.normal_enabled && config.thinking_enabled {
+                config.default_mode = "thinking".into();
+            } else if !config.thinking_enabled && config.default_mode == "thinking" {
+                config.default_mode = "normal".into();
+            }
+            if config.reserved_output_tokens == 0 {
+                config.reserved_output_tokens = default_reserved_output_tokens();
+            }
+            if config.reserved_compression_tokens == 0 {
+                config.reserved_compression_tokens = default_reserved_compression_tokens();
+            }
+            (model_id.clone(), config)
+        })
+        .collect();
+    provider
+}
+
+fn model_config_for_provider_model(
+    provider: &ProviderConfig,
+    model_id: &str,
+) -> ProviderModelConfig {
+    provider
+        .model_configs
+        .get(model_id)
+        .cloned()
+        .unwrap_or_else(|| {
+            default_model_config_from_enabled(
+                provider.model_states.get(model_id).copied().unwrap_or(true),
+            )
+        })
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -561,11 +801,254 @@ enum OrchestrationIntent {
 const DEFAULT_AGENT_MAX_TURNS: usize = 20;
 const COMPLEX_AGENT_MAX_TURNS: usize = 40;
 const SUBAGENT_MAX_TURNS: usize = 30;
+const TITLE_GENERATION_MAX_TOKENS: u32 = 32;
+const DOCUMENT_READ_DEFAULT_MAX_CHARS: usize = 2400;
+const APPROVAL_WAIT_TIMEOUT_SECS: u64 = 120;
+const AUTO_CONTINUE_TOKEN_MARGIN: u64 = 128;
+const AUTO_CONTINUE_MAX_CYCLES: u8 = 3;
+const TOOL_RESULT_PERSIST_MAX_CHARS: usize = 24_000;
+const SUBAGENT_RESULT_PERSIST_MAX_CHARS: usize = 24_000;
 
-fn max_turns_for_intent(intent: OrchestrationIntent) -> usize {
-    match intent {
-        OrchestrationIntent::Complex => COMPLEX_AGENT_MAX_TURNS,
-        OrchestrationIntent::Simple | OrchestrationIntent::Quick => DEFAULT_AGENT_MAX_TURNS,
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct SystemConfig {
+    system_provider_id: Option<String>,
+    system_model_id: Option<String>,
+    #[serde(default)]
+    runtime_params: HashMap<String, SystemRuntimeParamValue>,
+}
+
+impl Default for SystemConfig {
+    fn default() -> Self {
+        default_system_config()
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(untagged)]
+enum SystemRuntimeParamValue {
+    Number(f64),
+    Boolean(bool),
+    String(String),
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct SystemConfigPayload {
+    system_provider_id: Option<String>,
+    system_model_id: Option<String>,
+    #[serde(default)]
+    runtime_params: HashMap<String, SystemRuntimeParamValue>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct SystemRuntimeParamMeta {
+    key: &'static str,
+    label: &'static str,
+    description: &'static str,
+    value_type: &'static str,
+    default_value: SystemRuntimeParamValue,
+    min: Option<f64>,
+    max: Option<f64>,
+    options: Option<Vec<&'static str>>,
+    category: &'static str,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct AiAssistGeneratePayload {
+    kind: String,
+    title: Option<String>,
+    description: Option<String>,
+    prompt: Option<String>,
+    input: Option<String>,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct AiAssistGenerateResult {
+    text: String,
+}
+
+fn runtime_param_meta() -> Vec<SystemRuntimeParamMeta> {
+    vec![
+        SystemRuntimeParamMeta {
+            key: "agent.maxTurns.normal",
+            label: "主 Agent 普通最大工具轮次",
+            description: "普通任务在一次模型运行中允许的最大工具轮次。",
+            value_type: "number",
+            default_value: SystemRuntimeParamValue::Number(DEFAULT_AGENT_MAX_TURNS as f64),
+            min: Some(1.0),
+            max: Some(200.0),
+            options: None,
+            category: "Agent",
+        },
+        SystemRuntimeParamMeta {
+            key: "agent.maxTurns.complex",
+            label: "主 Agent 复杂最大工具轮次",
+            description: "复杂任务在一次模型运行中允许的最大工具轮次。",
+            value_type: "number",
+            default_value: SystemRuntimeParamValue::Number(COMPLEX_AGENT_MAX_TURNS as f64),
+            min: Some(1.0),
+            max: Some(300.0),
+            options: None,
+            category: "Agent",
+        },
+        SystemRuntimeParamMeta {
+            key: "subagent.maxTurns",
+            label: "子 Agent 最大工具轮次",
+            description: "每个 runtime subagent 允许的最大工具轮次。",
+            value_type: "number",
+            default_value: SystemRuntimeParamValue::Number(SUBAGENT_MAX_TURNS as f64),
+            min: Some(1.0),
+            max: Some(200.0),
+            options: None,
+            category: "Agent",
+        },
+        SystemRuntimeParamMeta {
+            key: "title.maxTokens",
+            label: "标题生成 maxTokens",
+            description: "会话标题自动生成的最大输出 token 数。",
+            value_type: "number",
+            default_value: SystemRuntimeParamValue::Number(TITLE_GENERATION_MAX_TOKENS as f64),
+            min: Some(8.0),
+            max: Some(256.0),
+            options: None,
+            category: "生成",
+        },
+        SystemRuntimeParamMeta {
+            key: "document.read.maxChars",
+            label: "文档读取默认 maxChars",
+            description: "read_document 未指定 maxChars 时读取的默认字符数。",
+            value_type: "number",
+            default_value: SystemRuntimeParamValue::Number(DOCUMENT_READ_DEFAULT_MAX_CHARS as f64),
+            min: Some(200.0),
+            max: Some(12000.0),
+            options: None,
+            category: "文档",
+        },
+        SystemRuntimeParamMeta {
+            key: "approval.timeoutSecs",
+            label: "approval 等待超时秒数",
+            description: "MCP 工具审批等待用户响应的最长时间。",
+            value_type: "number",
+            default_value: SystemRuntimeParamValue::Number(APPROVAL_WAIT_TIMEOUT_SECS as f64),
+            min: Some(10.0),
+            max: Some(3600.0),
+            options: None,
+            category: "确认",
+        },
+        SystemRuntimeParamMeta {
+            key: "generation.autoContinueTokenMargin",
+            label: "自动续写 token margin",
+            description: "输出接近 maxTokens 时触发自动续写的 token 余量。",
+            value_type: "number",
+            default_value: SystemRuntimeParamValue::Number(AUTO_CONTINUE_TOKEN_MARGIN as f64),
+            min: Some(1.0),
+            max: Some(2048.0),
+            options: None,
+            category: "生成",
+        },
+        SystemRuntimeParamMeta {
+            key: "generation.autoContinueMaxCycles",
+            label: "自动续写最大轮次",
+            description: "单次回复因输出上限或结构未完成而自动续写的最大次数。",
+            value_type: "number",
+            default_value: SystemRuntimeParamValue::Number(AUTO_CONTINUE_MAX_CYCLES as f64),
+            min: Some(0.0),
+            max: Some(20.0),
+            options: None,
+            category: "生成",
+        },
+        SystemRuntimeParamMeta {
+            key: "persistence.toolResultMaxChars",
+            label: "工具结果持久化长度",
+            description: "保存工具结果摘要时保留的最大字符数。",
+            value_type: "number",
+            default_value: SystemRuntimeParamValue::Number(TOOL_RESULT_PERSIST_MAX_CHARS as f64),
+            min: Some(1000.0),
+            max: Some(100000.0),
+            options: None,
+            category: "持久化",
+        },
+        SystemRuntimeParamMeta {
+            key: "persistence.subagentResultMaxChars",
+            label: "子 Agent 结果持久化长度",
+            description: "保存子 Agent 结果时保留的最大字符数。",
+            value_type: "number",
+            default_value: SystemRuntimeParamValue::Number(
+                SUBAGENT_RESULT_PERSIST_MAX_CHARS as f64,
+            ),
+            min: Some(1000.0),
+            max: Some(100000.0),
+            options: None,
+            category: "持久化",
+        },
+    ]
+}
+
+fn default_system_config() -> SystemConfig {
+    SystemConfig {
+        system_provider_id: None,
+        system_model_id: None,
+        runtime_params: runtime_param_meta()
+            .into_iter()
+            .map(|meta| (meta.key.to_string(), meta.default_value))
+            .collect(),
+    }
+}
+
+fn normalize_system_config(payload: SystemConfigPayload) -> Result<SystemConfig, String> {
+    let mut config = default_system_config();
+    config.system_provider_id = payload
+        .system_provider_id
+        .and_then(|value| (!value.trim().is_empty()).then(|| value.trim().to_string()));
+    config.system_model_id = payload
+        .system_model_id
+        .and_then(|value| (!value.trim().is_empty()).then(|| value.trim().to_string()));
+    for meta in runtime_param_meta() {
+        let Some(value) = payload.runtime_params.get(meta.key).cloned() else {
+            continue;
+        };
+        let normalized = match (meta.value_type, value) {
+            ("number", SystemRuntimeParamValue::Number(value)) => {
+                if let Some(min) = meta.min {
+                    if value < min {
+                        return Err(format!("{} must be at least {}.", meta.label, min));
+                    }
+                }
+                if let Some(max) = meta.max {
+                    if value > max {
+                        return Err(format!("{} must be at most {}.", meta.label, max));
+                    }
+                }
+                SystemRuntimeParamValue::Number(value)
+            }
+            ("boolean", SystemRuntimeParamValue::Boolean(value)) => {
+                SystemRuntimeParamValue::Boolean(value)
+            }
+            ("string" | "enum", SystemRuntimeParamValue::String(value)) => {
+                if let Some(options) = &meta.options {
+                    if !options.iter().any(|option| *option == value) {
+                        return Err(format!("{} has an unsupported value.", meta.label));
+                    }
+                }
+                SystemRuntimeParamValue::String(value)
+            }
+            _ => return Err(format!("{} has the wrong value type.", meta.label)),
+        };
+        config
+            .runtime_params
+            .insert(meta.key.to_string(), normalized);
+    }
+    Ok(config)
+}
+
+fn system_number(config: &SystemConfig, key: &str, fallback: f64) -> f64 {
+    match config.runtime_params.get(key) {
+        Some(SystemRuntimeParamValue::Number(value)) => *value,
+        _ => fallback,
     }
 }
 
@@ -601,6 +1084,7 @@ struct RigHookState {
     current_assistant_has_text: bool,
     current_turn_closed_for_tools: bool,
     needs_followup_message: bool,
+    auto_continue_tail_anchor: Option<String>,
     model_call_sequence: u32,
     current_model_trace_node_id: Option<String>,
     current_model_started_at: Option<String>,
@@ -614,6 +1098,7 @@ struct RigRunHook {
     ctx: RunContextSnapshot,
     hook_state: Arc<Mutex<RigHookState>>,
     tools: Vec<McpRuntimeTool>,
+    context_input_budget: u32,
 }
 
 #[derive(Clone)]
@@ -641,6 +1126,7 @@ struct SubagentRigTool {
     system_prompt: Option<String>,
     temperature: f32,
     max_tokens: Option<u32>,
+    disable_thinking: bool,
     option_confirmation_enabled: bool,
 }
 
@@ -673,10 +1159,12 @@ struct DocumentLibraryRigTool {
 enum DocumentToolKind {
     ListCollections,
     SearchDocuments,
+    ReadDocumentSummary,
     ReadDocument,
     CreateCollection,
     CreateDocument,
     UpdateDocument,
+    PatchDocument,
     DeleteDocument,
 }
 
@@ -771,8 +1259,27 @@ struct DocumentPayload {
     id: Option<String>,
     collection_id: String,
     title: String,
-    content: String,
+    content: Option<String>,
     summary: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct DocumentPatchPayload {
+    document_id: String,
+    title: Option<String>,
+    summary: Option<String>,
+    operations: Vec<DocumentPatchOperation>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct DocumentPatchOperation {
+    op: String,
+    target: Option<String>,
+    text: Option<String>,
+    replacement: Option<String>,
+    occurrence: Option<usize>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -798,6 +1305,10 @@ struct DocumentReadInput {
     document_id: String,
     mode: Option<String>,
     max_chars: Option<usize>,
+    chunk_ids: Option<Vec<String>>,
+    heading: Option<String>,
+    offset: Option<usize>,
+    limit: Option<usize>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -818,6 +1329,7 @@ struct TaskListToolItemInput {
 #[derive(Default)]
 struct AppStateInner {
     providers: Vec<ProviderConfig>,
+    system_config: SystemConfig,
     agents: Vec<AgentDefinition>,
     conversations: Vec<Conversation>,
     messages: HashMap<String, Vec<Message>>,
@@ -827,6 +1339,8 @@ struct AppStateInner {
     subagent_runs_by_conversation_id: HashMap<String, Vec<SubagentRun>>,
     document_activities_by_conversation_id: HashMap<String, Vec<DocumentActivity>>,
     trace_nodes_by_conversation_id: HashMap<String, Vec<TraceNode>>,
+    usage_events_by_conversation_id: HashMap<String, Vec<UsageEvent>>,
+    openrouter_catalog: Vec<OpenRouterCatalogModel>,
     mcp_servers: Vec<McpServerConfig>,
     mcp_profiles: Vec<McpProfile>,
     mcp_clients: HashMap<String, McpClientEntry>,
@@ -858,6 +1372,16 @@ fn provider_store_path(app: &AppHandle) -> Result<PathBuf, String> {
     fs::create_dir_all(&dir)
         .map_err(|error| format!("Failed to create app data directory: {error}"))?;
     Ok(dir.join("providers.json"))
+}
+
+fn system_config_store_path(app: &AppHandle) -> Result<PathBuf, String> {
+    let dir = app
+        .path()
+        .app_data_dir()
+        .map_err(|error| format!("Failed to resolve app data directory: {error}"))?;
+    fs::create_dir_all(&dir)
+        .map_err(|error| format!("Failed to create app data directory: {error}"))?;
+    Ok(dir.join("system_config.json"))
 }
 
 fn mcp_store_path(app: &AppHandle) -> Result<PathBuf, String> {
@@ -1269,6 +1793,38 @@ fn init_database(path: &PathBuf) -> Result<(), String> {
             ON trace_nodes(run_id, started_at);
         CREATE INDEX IF NOT EXISTS idx_trace_nodes_message
             ON trace_nodes(message_id, started_at);
+
+        CREATE TABLE IF NOT EXISTS usage_events (
+            id TEXT PRIMARY KEY,
+            run_id TEXT NOT NULL,
+            conversation_id TEXT NOT NULL,
+            message_id TEXT,
+            provider_id TEXT NOT NULL,
+            model_id TEXT NOT NULL,
+            input_tokens INTEGER,
+            output_tokens INTEGER,
+            total_tokens INTEGER,
+            reasoning_tokens INTEGER,
+            cache_read_tokens INTEGER,
+            cache_write_tokens INTEGER,
+            cost_usd REAL,
+            missing_usage INTEGER NOT NULL DEFAULT 0,
+            created_at TEXT NOT NULL
+        );
+
+        CREATE INDEX IF NOT EXISTS idx_usage_events_conversation
+            ON usage_events(conversation_id, created_at);
+        CREATE INDEX IF NOT EXISTS idx_usage_events_run
+            ON usage_events(run_id, created_at);
+
+        CREATE TABLE IF NOT EXISTS openrouter_model_catalog (
+            id TEXT PRIMARY KEY,
+            name TEXT,
+            context_length INTEGER,
+            max_completion_tokens INTEGER,
+            pricing_json TEXT NOT NULL,
+            fetched_at TEXT NOT NULL
+        );
         "#,
     )
     .map_err(|error| format!("Failed to initialize database: {error}"))?;
@@ -1652,6 +2208,43 @@ fn row_to_trace_node(row: &rusqlite::Row<'_>) -> rusqlite::Result<TraceNode> {
         metadata_json: parse_optional_json(row.get("metadata_json")?),
         started_at: row.get("started_at")?,
         finished_at: row.get("finished_at")?,
+    })
+}
+
+fn row_to_usage_event(row: &rusqlite::Row<'_>) -> rusqlite::Result<UsageEvent> {
+    let to_u64 = |value: Option<i64>| value.and_then(|item| u64::try_from(item).ok());
+    Ok(UsageEvent {
+        id: row.get("id")?,
+        run_id: row.get("run_id")?,
+        conversation_id: row.get("conversation_id")?,
+        message_id: row.get("message_id")?,
+        provider_id: row.get("provider_id")?,
+        model_id: row.get("model_id")?,
+        input_tokens: to_u64(row.get("input_tokens")?),
+        output_tokens: to_u64(row.get("output_tokens")?),
+        total_tokens: to_u64(row.get("total_tokens")?),
+        reasoning_tokens: to_u64(row.get("reasoning_tokens")?),
+        cache_read_tokens: to_u64(row.get("cache_read_tokens")?),
+        cache_write_tokens: to_u64(row.get("cache_write_tokens")?),
+        cost_usd: row.get("cost_usd")?,
+        missing_usage: row.get::<_, i64>("missing_usage")? != 0,
+        created_at: row.get("created_at")?,
+    })
+}
+
+fn row_to_catalog_model(row: &rusqlite::Row<'_>) -> rusqlite::Result<OpenRouterCatalogModel> {
+    let pricing_json: String = row.get("pricing_json")?;
+    Ok(OpenRouterCatalogModel {
+        id: row.get("id")?,
+        name: row.get("name")?,
+        context_length: row
+            .get::<_, Option<i64>>("context_length")?
+            .and_then(|value| u32::try_from(value).ok()),
+        max_completion_tokens: row
+            .get::<_, Option<i64>>("max_completion_tokens")?
+            .and_then(|value| u32::try_from(value).ok()),
+        pricing: serde_json::from_str(&pricing_json).unwrap_or_default(),
+        fetched_at: row.get("fetched_at")?,
     })
 }
 
@@ -2089,14 +2682,19 @@ fn get_task_list_db(path: &PathBuf, conversation_id: &str) -> Result<Option<Task
 }
 
 fn document_summary(content: &str) -> String {
-    content
+    let summary = content
         .split_whitespace()
         .take(80)
         .collect::<Vec<_>>()
         .join(" ")
         .chars()
         .take(420)
-        .collect()
+        .collect::<String>();
+    if summary.trim().is_empty() {
+        "空白文档，等待分段写入。".into()
+    } else {
+        summary
+    }
 }
 
 fn estimate_tokens(content: &str) -> i64 {
@@ -2266,13 +2864,10 @@ fn save_library_document_db(
     let collection = load_document_collection_db(path, &payload.collection_id)?
         .ok_or_else(|| "Document collection not found.".to_string())?;
     let title = payload.title.trim().to_string();
-    let content = payload.content.trim().to_string();
     if title.is_empty() {
         return Err("Document title is required.".into());
     }
-    if content.is_empty() {
-        return Err("Document content is required.".into());
-    }
+    let content = payload.content.unwrap_or_default();
     let timestamp = now();
     let existing = if let Some(document_id) = payload.id.as_deref() {
         load_document_db(path, document_id)?
@@ -2335,6 +2930,148 @@ fn save_library_document_db(
     tx.commit()
         .map_err(|error| format!("Failed to commit document transaction: {error}"))?;
     Ok(document)
+}
+
+fn resolve_patch_anchor(
+    content: &str,
+    target: &str,
+    occurrence: Option<usize>,
+) -> Result<(usize, usize), String> {
+    if target.is_empty() {
+        return Err("Patch target cannot be empty.".into());
+    }
+    let matches = content.match_indices(target).collect::<Vec<_>>();
+    if matches.is_empty() {
+        return Err("Patch target was not found in the document.".into());
+    }
+    let selected = if let Some(occurrence) = occurrence {
+        if occurrence == 0 {
+            return Err("Patch occurrence is 1-based and must be greater than 0.".into());
+        }
+        matches.get(occurrence - 1).copied().ok_or_else(|| {
+            format!(
+                "Patch occurrence {occurrence} was requested, but target appears only {} time(s).",
+                matches.len()
+            )
+        })?
+    } else {
+        if matches.len() != 1 {
+            return Err(format!(
+                "Patch target is ambiguous: it appears {} time(s). Provide occurrence to choose one.",
+                matches.len()
+            ));
+        }
+        matches[0]
+    };
+    Ok((selected.0, selected.0 + target.len()))
+}
+
+fn apply_document_patch_operations(
+    original: &str,
+    operations: &[DocumentPatchOperation],
+) -> Result<String, String> {
+    if operations.is_empty() {
+        return Err("Patch operations are required.".into());
+    }
+    if operations.len() > 50 {
+        return Err("Patch operation limit exceeded; use 50 or fewer operations.".into());
+    }
+    let mut content = original.to_string();
+    for (index, operation) in operations.iter().enumerate() {
+        let op = operation.op.trim();
+        match op {
+            "replace" => {
+                let target = operation
+                    .target
+                    .as_deref()
+                    .ok_or_else(|| format!("Patch operation {} requires target.", index + 1))?;
+                let replacement = operation.replacement.as_deref().ok_or_else(|| {
+                    format!("Patch operation {} requires replacement.", index + 1)
+                })?;
+                let (start, end) = resolve_patch_anchor(&content, target, operation.occurrence)
+                    .map_err(|error| format!("Patch operation {} failed: {error}", index + 1))?;
+                content.replace_range(start..end, replacement);
+            }
+            "insertBefore" | "insert_after" | "insertAfter" | "insert_before" => {
+                let target = operation
+                    .target
+                    .as_deref()
+                    .ok_or_else(|| format!("Patch operation {} requires target.", index + 1))?;
+                let text = operation
+                    .text
+                    .as_deref()
+                    .ok_or_else(|| format!("Patch operation {} requires text.", index + 1))?;
+                let (start, end) = resolve_patch_anchor(&content, target, operation.occurrence)
+                    .map_err(|error| format!("Patch operation {} failed: {error}", index + 1))?;
+                let insert_at = if op == "insertBefore" || op == "insert_before" {
+                    start
+                } else {
+                    end
+                };
+                content.insert_str(insert_at, text);
+            }
+            "append" => {
+                let text = operation
+                    .text
+                    .as_deref()
+                    .ok_or_else(|| format!("Patch operation {} requires text.", index + 1))?;
+                content.push_str(text);
+            }
+            "prepend" => {
+                let text = operation
+                    .text
+                    .as_deref()
+                    .ok_or_else(|| format!("Patch operation {} requires text.", index + 1))?;
+                content.insert_str(0, text);
+            }
+            _ => {
+                return Err(format!(
+                    "Patch operation {} has unsupported op '{}'.",
+                    index + 1,
+                    operation.op
+                ));
+            }
+        }
+    }
+    if content.trim().is_empty() {
+        return Err("Patch would leave the document empty.".into());
+    }
+    Ok(content)
+}
+
+fn patch_library_document_db(
+    path: &PathBuf,
+    payload: DocumentPatchPayload,
+) -> Result<(LibraryDocument, usize), String> {
+    let existing = load_document_db(path, &payload.document_id)?
+        .ok_or_else(|| "Document not found.".to_string())?;
+    if existing.deleted_at.is_some() {
+        return Err("Document has been deleted.".into());
+    }
+    let operation_count = payload.operations.len();
+    let content = apply_document_patch_operations(&existing.content, &payload.operations)?;
+    let title = payload
+        .title
+        .map(|value| value.trim().to_string())
+        .filter(|value| !value.is_empty())
+        .unwrap_or_else(|| existing.title.clone());
+    let summary = payload
+        .summary
+        .map(|value| value.trim().to_string())
+        .filter(|value| !value.is_empty());
+    let document = save_library_document_db(
+        path,
+        DocumentPayload {
+            id: Some(existing.id),
+            collection_id: existing.collection_id,
+            title,
+            content: Some(content),
+            summary,
+        },
+        &existing.source_type,
+        existing.source_path,
+    )?;
+    Ok((document, operation_count))
 }
 
 fn list_documents_db(path: &PathBuf, collection_id: &str) -> Result<Vec<LibraryDocument>, String> {
@@ -2561,6 +3298,174 @@ fn insert_trace_node_db(path: &PathBuf, node: &TraceNode) -> Result<(), String> 
     )
     .map_err(|error| format!("Failed to save trace node: {error}"))?;
     Ok(())
+}
+
+fn insert_usage_event_db(path: &PathBuf, event: &UsageEvent) -> Result<(), String> {
+    if path.as_os_str().is_empty() {
+        return Ok(());
+    }
+    let conn = open_database(path)?;
+    conn.execute(
+        r#"
+        INSERT INTO usage_events
+        (id, run_id, conversation_id, message_id, provider_id, model_id, input_tokens,
+         output_tokens, total_tokens, reasoning_tokens, cache_read_tokens, cache_write_tokens,
+         cost_usd, missing_usage, created_at)
+        VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)
+        ON CONFLICT(id) DO UPDATE SET
+            run_id = excluded.run_id,
+            conversation_id = excluded.conversation_id,
+            message_id = excluded.message_id,
+            provider_id = excluded.provider_id,
+            model_id = excluded.model_id,
+            input_tokens = excluded.input_tokens,
+            output_tokens = excluded.output_tokens,
+            total_tokens = excluded.total_tokens,
+            reasoning_tokens = excluded.reasoning_tokens,
+            cache_read_tokens = excluded.cache_read_tokens,
+            cache_write_tokens = excluded.cache_write_tokens,
+            cost_usd = excluded.cost_usd,
+            missing_usage = excluded.missing_usage,
+            created_at = excluded.created_at
+        "#,
+        params![
+            event.id,
+            event.run_id,
+            event.conversation_id,
+            event.message_id,
+            event.provider_id,
+            event.model_id,
+            event.input_tokens.map(|value| value as i64),
+            event.output_tokens.map(|value| value as i64),
+            event.total_tokens.map(|value| value as i64),
+            event.reasoning_tokens.map(|value| value as i64),
+            event.cache_read_tokens.map(|value| value as i64),
+            event.cache_write_tokens.map(|value| value as i64),
+            event.cost_usd,
+            if event.missing_usage { 1_i64 } else { 0_i64 },
+            event.created_at,
+        ],
+    )
+    .map_err(|error| format!("Failed to save usage event: {error}"))?;
+    Ok(())
+}
+
+fn load_usage_events_db(path: &PathBuf, conversation_id: &str) -> Result<Vec<UsageEvent>, String> {
+    let conn = open_database(path)?;
+    let mut stmt = conn
+        .prepare("SELECT * FROM usage_events WHERE conversation_id = ?1 ORDER BY created_at ASC")
+        .map_err(|error| format!("Failed to prepare usage query: {error}"))?;
+    let rows = stmt
+        .query_map(params![conversation_id], row_to_usage_event)
+        .map_err(|error| format!("Failed to query usage events: {error}"))?;
+    rows.collect::<Result<Vec<_>, _>>()
+        .map_err(|error| format!("Failed to read usage events: {error}"))
+}
+
+fn usage_summary_from_events(
+    conversation_id: &str,
+    events: &[UsageEvent],
+) -> ConversationUsageSummary {
+    let mut summary = ConversationUsageSummary {
+        conversation_id: conversation_id.to_string(),
+        event_count: events.len() as u64,
+        ..ConversationUsageSummary::default()
+    };
+    for event in events {
+        if event.missing_usage {
+            summary.missing_usage_count += 1;
+        }
+        summary.input_tokens += event.input_tokens.unwrap_or(0);
+        summary.output_tokens += event.output_tokens.unwrap_or(0);
+        summary.total_tokens += event
+            .total_tokens
+            .unwrap_or_else(|| event.input_tokens.unwrap_or(0) + event.output_tokens.unwrap_or(0));
+        summary.reasoning_tokens += event.reasoning_tokens.unwrap_or(0);
+        summary.cache_read_tokens += event.cache_read_tokens.unwrap_or(0);
+        summary.cache_write_tokens += event.cache_write_tokens.unwrap_or(0);
+        if !event.missing_usage {
+            summary.latest_input_tokens = event.input_tokens;
+            summary.latest_total_tokens = event.total_tokens.or_else(|| {
+                Some(event.input_tokens.unwrap_or(0) + event.output_tokens.unwrap_or(0))
+            });
+        }
+        summary.latest_created_at = Some(event.created_at.clone());
+    }
+    summary
+}
+
+async fn latest_real_input_tokens_for_conversation(
+    state: &AppState,
+    conversation_id: &str,
+) -> Option<u64> {
+    let db_path = { state.lock().await.db_path.clone() };
+    let events = if db_path.as_os_str().is_empty() {
+        state
+            .lock()
+            .await
+            .usage_events_by_conversation_id
+            .get(conversation_id)
+            .cloned()
+            .unwrap_or_default()
+    } else {
+        load_usage_events_db(&db_path, conversation_id).unwrap_or_default()
+    };
+    events
+        .iter()
+        .rev()
+        .find(|event| !event.missing_usage && event.input_tokens.is_some())
+        .and_then(|event| event.input_tokens)
+}
+
+fn save_openrouter_catalog_db(
+    path: &PathBuf,
+    catalog: &[OpenRouterCatalogModel],
+) -> Result<(), String> {
+    if path.as_os_str().is_empty() {
+        return Ok(());
+    }
+    let mut conn = open_database(path)?;
+    let tx = conn
+        .transaction()
+        .map_err(|error| format!("Failed to start catalog transaction: {error}"))?;
+    tx.execute("DELETE FROM openrouter_model_catalog", [])
+        .map_err(|error| format!("Failed to clear OpenRouter catalog: {error}"))?;
+    for model in catalog {
+        tx.execute(
+            r#"
+            INSERT INTO openrouter_model_catalog
+            (id, name, context_length, max_completion_tokens, pricing_json, fetched_at)
+            VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+            "#,
+            params![
+                model.id,
+                model.name,
+                model.context_length.map(i64::from),
+                model.max_completion_tokens.map(i64::from),
+                serde_json::to_string(&model.pricing).unwrap_or_else(|_| "{}".into()),
+                model.fetched_at,
+            ],
+        )
+        .map_err(|error| format!("Failed to save OpenRouter catalog model: {error}"))?;
+    }
+    tx.commit()
+        .map_err(|error| format!("Failed to commit OpenRouter catalog: {error}"))?;
+    Ok(())
+}
+
+fn load_openrouter_catalog_db(path: &PathBuf) -> Result<Vec<OpenRouterCatalogModel>, String> {
+    if path.as_os_str().is_empty() || !path.exists() {
+        return Ok(Vec::new());
+    }
+    let conn = open_database(path)?;
+    let mut stmt = conn
+        .prepare("SELECT * FROM openrouter_model_catalog ORDER BY id ASC")
+        .map_err(|error| format!("Failed to prepare OpenRouter catalog query: {error}"))?;
+    let rows = stmt
+        .query_map([], row_to_catalog_model)
+        .map_err(|error| format!("Failed to query OpenRouter catalog: {error}"))?;
+    rows.collect::<Result<Vec<_>, _>>()
+        .map_err(|error| format!("Failed to read OpenRouter catalog: {error}"))
 }
 
 fn log_trace_write_error(app: &AppHandle, node: &TraceNode, error: String) {
@@ -2856,14 +3761,21 @@ fn search_documents_db(path: &PathBuf, input: DocumentSearchInput) -> Result<Val
     Ok(json!({ "matches": results }))
 }
 
-fn read_document_for_llm_db(path: &PathBuf, input: DocumentReadInput) -> Result<Value, String> {
+fn read_document_for_llm_db(
+    path: &PathBuf,
+    input: DocumentReadInput,
+    default_max_chars: usize,
+) -> Result<Value, String> {
     let document = load_document_db(path, &input.document_id)?
         .ok_or_else(|| "Document not found.".to_string())?;
     if document.deleted_at.is_some() {
         return Err("Document has been deleted.".into());
     }
     let mode = input.mode.unwrap_or_else(|| "summary".into());
-    let max_chars = input.max_chars.unwrap_or(2400).clamp(200, 12000);
+    let max_chars = input
+        .max_chars
+        .unwrap_or(default_max_chars)
+        .clamp(200, 12000);
     if mode == "full" {
         let mut content = document.content.clone();
         if content.chars().count() > max_chars {
@@ -2879,38 +3791,76 @@ fn read_document_for_llm_db(path: &PathBuf, input: DocumentReadInput) -> Result<
     }
     if mode == "chunks" {
         let conn = open_database(path)?;
-        let mut stmt = conn
-            .prepare("SELECT id, heading, content, token_estimate FROM document_chunks WHERE document_id = ?1 ORDER BY position ASC LIMIT 6")
-            .map_err(|error| format!("Failed to prepare document chunks: {error}"))?;
+        let mut stmt = conn.prepare(
+            "SELECT id, position, heading, content, token_estimate FROM document_chunks WHERE document_id = ?1 ORDER BY position ASC",
+        )
+        .map_err(|error| format!("Failed to prepare document chunks: {error}"))?;
+        let chunk_ids = input
+            .chunk_ids
+            .unwrap_or_default()
+            .into_iter()
+            .collect::<HashSet<_>>();
+        let heading_filter = input
+            .heading
+            .map(|value| value.trim().to_lowercase())
+            .filter(|value| !value.is_empty());
+        let offset = input.offset.unwrap_or(0);
+        let limit = input.limit.unwrap_or(6).clamp(1, 12);
         let rows = stmt
             .query_map(params![document.id], |row| {
-                let content: String = row.get(2)?;
-                Ok(json!({
-                    "chunkId": row.get::<_, String>(0)?,
-                    "heading": row.get::<_, Option<String>>(1)?,
-                    "content": content.chars().take(max_chars / 2).collect::<String>(),
-                    "tokenEstimate": row.get::<_, i64>(3)?,
-                }))
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, i64>(1)?,
+                    row.get::<_, Option<String>>(2)?,
+                    row.get::<_, String>(3)?,
+                    row.get::<_, i64>(4)?,
+                ))
             })
             .map_err(|error| format!("Failed to query document chunks: {error}"))?;
         let mut chunks = Vec::new();
+        let mut matched = 0_usize;
+        let per_chunk_limit = (max_chars / limit.max(1)).clamp(200, 4000);
         for row in rows {
-            chunks.push(row.map_err(|error| format!("Failed to read document chunk: {error}"))?);
+            let (chunk_id, position, heading, content, token_estimate) =
+                row.map_err(|error| format!("Failed to read document chunk: {error}"))?;
+            if !chunk_ids.is_empty() && !chunk_ids.contains(&chunk_id) {
+                continue;
+            }
+            if let Some(filter) = &heading_filter {
+                let heading = heading.clone().unwrap_or_default().to_lowercase();
+                if !heading.contains(filter) {
+                    continue;
+                }
+            }
+            if matched < offset {
+                matched += 1;
+                continue;
+            }
+            if chunks.len() >= limit {
+                break;
+            }
+            matched += 1;
+            let truncated = content.chars().count() > per_chunk_limit;
+            chunks.push(json!({
+                "chunkId": chunk_id,
+                "position": position,
+                "heading": heading,
+                "content": content.chars().take(per_chunk_limit).collect::<String>(),
+                "truncated": truncated,
+                "tokenEstimate": token_estimate,
+            }));
         }
         return Ok(json!({
             "documentId": document.id,
             "title": document.title,
             "mode": "chunks",
             "summary": document.summary,
+            "stats": document_stats_json(path, &document),
             "chunks": chunks,
+            "headings": document_headings_json(path, &document.id),
         }));
     }
-    Ok(json!({
-        "documentId": document.id,
-        "title": document.title,
-        "mode": "summary",
-        "summary": document.summary.unwrap_or_else(|| document_summary(&document.content)),
-    }))
+    Ok(document_summary_for_llm(path, &document))
 }
 
 fn list_document_summaries_db(
@@ -3068,6 +4018,11 @@ fn delete_conversation_artifacts_db(path: &PathBuf, conversation_id: &str) -> Re
     )
     .map_err(|error| format!("Failed to delete trace nodes: {error}"))?;
     conn.execute(
+        "DELETE FROM usage_events WHERE conversation_id = ?1",
+        params![conversation_id],
+    )
+    .map_err(|error| format!("Failed to delete usage events: {error}"))?;
+    conn.execute(
         "DELETE FROM task_items WHERE conversation_id = ?1",
         params![conversation_id],
     )
@@ -3189,7 +4144,12 @@ fn load_providers_from_disk(app: &AppHandle) -> Result<Vec<ProviderConfig>, Stri
     }
     let contents =
         fs::read_to_string(path).map_err(|error| format!("Failed to read providers: {error}"))?;
-    serde_json::from_str(&contents).map_err(|error| format!("Failed to parse providers: {error}"))
+    let providers: Vec<ProviderConfig> = serde_json::from_str(&contents)
+        .map_err(|error| format!("Failed to parse providers: {error}"))?;
+    Ok(providers
+        .into_iter()
+        .map(normalize_provider_config)
+        .collect())
 }
 
 fn save_providers_to_disk(app: &AppHandle, providers: &[ProviderConfig]) -> Result<(), String> {
@@ -3197,6 +4157,294 @@ fn save_providers_to_disk(app: &AppHandle, providers: &[ProviderConfig]) -> Resu
     let contents = serde_json::to_string_pretty(providers)
         .map_err(|error| format!("Failed to encode providers: {error}"))?;
     fs::write(path, contents).map_err(|error| format!("Failed to save providers: {error}"))
+}
+
+fn load_system_config_from_disk(app: &AppHandle) -> Result<SystemConfig, String> {
+    let path = system_config_store_path(app)?;
+    if !path.exists() {
+        return Ok(default_system_config());
+    }
+    let contents = fs::read_to_string(path)
+        .map_err(|error| format!("Failed to read system config: {error}"))?;
+    let payload: SystemConfigPayload = serde_json::from_str(&contents)
+        .map_err(|error| format!("Failed to parse system config: {error}"))?;
+    normalize_system_config(payload)
+}
+
+fn save_system_config_to_disk(app: &AppHandle, config: &SystemConfig) -> Result<(), String> {
+    let path = system_config_store_path(app)?;
+    let contents = serde_json::to_string_pretty(config)
+        .map_err(|error| format!("Failed to encode system config: {error}"))?;
+    fs::write(path, contents).map_err(|error| format!("Failed to save system config: {error}"))
+}
+
+#[derive(Debug, Deserialize)]
+struct OpenRouterModelsResponse {
+    data: Vec<OpenRouterModelResponseItem>,
+}
+
+#[derive(Debug, Deserialize)]
+struct OpenRouterModelResponseItem {
+    id: String,
+    name: Option<String>,
+    context_length: Option<u32>,
+    top_provider: Option<OpenRouterTopProvider>,
+    pricing: Option<HashMap<String, String>>,
+}
+
+#[derive(Debug, Deserialize)]
+struct OpenRouterTopProvider {
+    max_completion_tokens: Option<u32>,
+}
+
+fn openrouter_price_per_million(
+    pricing: &Option<HashMap<String, String>>,
+    key: &str,
+) -> Option<f64> {
+    pricing
+        .as_ref()
+        .and_then(|items| items.get(key))
+        .and_then(|value| value.parse::<f64>().ok())
+        .map(|value| value * 1_000_000.0)
+}
+
+async fn fetch_openrouter_catalog() -> Result<Vec<OpenRouterCatalogModel>, String> {
+    let fetched_at = now();
+    let response = reqwest::Client::new()
+        .get("https://openrouter.ai/api/v1/models")
+        .header("Accept", "application/json")
+        .send()
+        .await
+        .map_err(|error| format!("Failed to fetch OpenRouter model catalog: {error}"))?
+        .error_for_status()
+        .map_err(|error| format!("OpenRouter model catalog request failed: {error}"))?
+        .json::<OpenRouterModelsResponse>()
+        .await
+        .map_err(|error| format!("Failed to parse OpenRouter model catalog: {error}"))?;
+    Ok(response
+        .data
+        .into_iter()
+        .map(|item| OpenRouterCatalogModel {
+            id: item.id,
+            name: item.name,
+            context_length: item.context_length,
+            max_completion_tokens: item
+                .top_provider
+                .and_then(|provider| provider.max_completion_tokens),
+            pricing: ModelPricing {
+                input: openrouter_price_per_million(&item.pricing, "prompt"),
+                output: openrouter_price_per_million(&item.pricing, "completion"),
+                cache_read: openrouter_price_per_million(&item.pricing, "input_cache_read"),
+                cache_write: openrouter_price_per_million(&item.pricing, "input_cache_write"),
+                reasoning: openrouter_price_per_million(&item.pricing, "reasoning"),
+            },
+            fetched_at: fetched_at.clone(),
+        })
+        .collect())
+}
+
+fn normalized_model_suffix(value: &str) -> String {
+    value.rsplit('/').next().unwrap_or(value).trim().to_string()
+}
+
+fn compact_model_match_key(value: &str) -> String {
+    value
+        .chars()
+        .filter(|ch| ch.is_ascii_alphanumeric())
+        .flat_map(|ch| ch.to_lowercase())
+        .collect()
+}
+
+fn provider_prefix_candidates(provider: &ProviderConfig) -> Vec<String> {
+    let mut values = vec![
+        provider.provider_type.clone(),
+        provider.id.clone(),
+        provider.label.clone(),
+    ];
+    if let Some(base_url) = &provider.base_url {
+        let without_scheme = base_url
+            .split_once("://")
+            .map(|(_, rest)| rest)
+            .unwrap_or(base_url);
+        let host = without_scheme.split('/').next().unwrap_or(without_scheme);
+        values.extend(
+            host.split('.')
+                .filter(|part| {
+                    !matches!(
+                        *part,
+                        "api" | "www" | "com" | "cn" | "ai" | "io" | "net" | "org" | "v1" | "v2"
+                    )
+                })
+                .map(str::to_string),
+        );
+    }
+    values
+        .into_iter()
+        .map(|value| compact_model_match_key(&value))
+        .filter(|value| !value.is_empty() && value != "openrouter")
+        .fold(Vec::<String>::new(), |mut values, value| {
+            if !values.contains(&value) {
+                values.push(value);
+            }
+            values
+        })
+}
+
+fn choose_catalog_match<'a>(
+    provider: &ProviderConfig,
+    model_id: &str,
+    catalog: &'a [OpenRouterCatalogModel],
+) -> (Option<&'a OpenRouterCatalogModel>, &'static str) {
+    if let Some(model) = catalog.iter().find(|item| item.id == model_id) {
+        return (Some(model), "matched");
+    }
+    let suffix = normalized_model_suffix(model_id);
+    let exact_suffix_matches = catalog
+        .iter()
+        .filter(|item| normalized_model_suffix(&item.id) == suffix)
+        .collect::<Vec<_>>();
+    if exact_suffix_matches.len() == 1 {
+        return (exact_suffix_matches.first().copied(), "matched");
+    }
+    if exact_suffix_matches.len() > 1 {
+        let prefix_candidates = provider_prefix_candidates(provider);
+        if !prefix_candidates.is_empty() {
+            let preferred = exact_suffix_matches
+                .iter()
+                .copied()
+                .filter(|item| {
+                    let prefix = item.id.split('/').next().unwrap_or_default();
+                    let compact_prefix = compact_model_match_key(prefix);
+                    prefix_candidates.iter().any(|candidate| {
+                        compact_prefix == *candidate
+                            || compact_prefix.contains(candidate)
+                            || candidate.contains(&compact_prefix)
+                    })
+                })
+                .collect::<Vec<_>>();
+            if preferred.len() == 1 {
+                return (preferred.first().copied(), "matched");
+            }
+        }
+        return (None, "conflict");
+    }
+    let suffix_lower = suffix.to_ascii_lowercase();
+    let lower_matches = catalog
+        .iter()
+        .filter(|item| normalized_model_suffix(&item.id).to_ascii_lowercase() == suffix_lower)
+        .collect::<Vec<_>>();
+    if lower_matches.len() == 1 {
+        return (lower_matches.first().copied(), "matched");
+    }
+    if lower_matches.len() > 1 {
+        return (None, "conflict");
+    }
+    let compact_suffix = compact_model_match_key(&suffix);
+    if compact_suffix.is_empty() {
+        return (None, "unmatched");
+    }
+    let compact_matches = catalog
+        .iter()
+        .filter(|item| {
+            compact_model_match_key(&normalized_model_suffix(&item.id)) == compact_suffix
+        })
+        .collect::<Vec<_>>();
+    if compact_matches.len() == 1 {
+        return (compact_matches.first().copied(), "matched");
+    }
+    if compact_matches.len() > 1 {
+        return (None, "conflict");
+    }
+    (None, "unmatched")
+}
+
+fn apply_catalog_to_model_config(
+    provider: &ProviderConfig,
+    model_id: &str,
+    config: &mut ProviderModelConfig,
+    catalog: &[OpenRouterCatalogModel],
+    force: bool,
+) {
+    let (matched, status) = choose_catalog_match(provider, model_id, catalog);
+    config.catalog_match_status = Some(status.into());
+    if status == "conflict" {
+        config.catalog_matched_model_id = None;
+        return;
+    }
+    let Some(model) = matched else {
+        config.catalog_matched_model_id = None;
+        return;
+    };
+    config.catalog_matched_model_id = Some(model.id.clone());
+    if force || config.context_length.is_none() {
+        config.context_length = model.context_length;
+    }
+    if force || config.max_completion_tokens.is_none() {
+        config.max_completion_tokens = model.max_completion_tokens;
+    }
+    if force || config.pricing_source != "manual" {
+        config.pricing = model.pricing.clone();
+        config.pricing_source = "openrouter_default".into();
+    }
+}
+
+fn match_providers_with_catalog(
+    providers: &[ProviderConfig],
+    catalog: &[OpenRouterCatalogModel],
+    force: bool,
+) -> (Vec<ProviderConfig>, usize, usize) {
+    let mut matched_count = 0;
+    let mut conflict_count = 0;
+    let providers = providers
+        .iter()
+        .cloned()
+        .map(|mut provider| {
+            let model_ids = if provider.model_ids.is_empty() {
+                vec![provider.default_model.clone()]
+            } else {
+                provider.model_ids.clone()
+            };
+            for model_id in model_ids {
+                let mut config = model_config_for_provider_model(&provider, &model_id);
+                apply_catalog_to_model_config(&provider, &model_id, &mut config, catalog, force);
+                if config.catalog_match_status.as_deref() == Some("matched") {
+                    matched_count += 1;
+                } else if config.catalog_match_status.as_deref() == Some("conflict") {
+                    conflict_count += 1;
+                }
+                provider.model_configs.insert(model_id, config);
+            }
+            normalize_provider_config(provider)
+        })
+        .collect();
+    (providers, matched_count, conflict_count)
+}
+
+async fn current_or_fetch_openrouter_catalog(
+    app: &AppHandle,
+    state: &AppState,
+) -> Result<Vec<OpenRouterCatalogModel>, String> {
+    let (existing, db_path) = {
+        let state = state.lock().await;
+        (state.openrouter_catalog.clone(), state.db_path.clone())
+    };
+    if !existing.is_empty() {
+        return Ok(existing);
+    }
+    let catalog = fetch_openrouter_catalog().await?;
+    if !db_path.as_os_str().is_empty() {
+        save_openrouter_catalog_db(&db_path, &catalog)?;
+    }
+    {
+        let mut state = state.lock().await;
+        if state.openrouter_catalog.is_empty() {
+            state.openrouter_catalog = catalog.clone();
+            let (providers, _, _) = match_providers_with_catalog(&state.providers, &catalog, false);
+            state.providers = providers;
+            save_providers_to_disk(app, &state.providers)?;
+        }
+        Ok(state.openrouter_catalog.clone())
+    }
 }
 
 fn load_mcp_servers_from_disk(app: &AppHandle) -> Result<Vec<McpServerConfig>, String> {
@@ -3241,6 +4489,7 @@ fn seed_state() -> AppState {
 
     Arc::new(Mutex::new(AppStateInner {
         providers,
+        system_config: default_system_config(),
         agents: builtin_agents(),
         conversations: vec![starter],
         messages: HashMap::from([("conv_starter".into(), Vec::new())]),
@@ -3279,6 +4528,8 @@ fn seed_state() -> AppState {
         option_confirmations_by_conversation_id: HashMap::new(),
         option_confirmation_senders: HashMap::new(),
         trace_nodes_by_conversation_id: HashMap::new(),
+        usage_events_by_conversation_id: HashMap::new(),
+        openrouter_catalog: Vec::new(),
         active_runs: HashMap::new(),
         db_path: PathBuf::new(),
         log_path: PathBuf::new(),
@@ -3533,7 +4784,7 @@ fn prompt_modules_for_context(ctx: &PromptContext) -> Vec<PromptModule> {
         modules.push(prompt_module(
             "subagent_tool_policy",
             310,
-            "Use delegate_subagents for complex work that benefits from isolated context or parallel decomposition. Each subagent must have a narrow, concrete deliverable such as a conclusion, draft, review, plan, document id, or implementation result. Put independent tasks in one batch. Do not delegate trivial work or create a generic all-purpose assistant. If a subagent needs user input, instruct it to call confirm_options directly and continue from that answer.",
+            "Use delegate_subagents for complex work that benefits from isolated context or parallel decomposition. Each subagent must have a narrow, concrete deliverable such as a conclusion, draft, review, plan, document id, or implementation result. Put independent tasks in one batch. Do not delegate trivial work or create a generic all-purpose assistant. If subagents will write documents for the same user task, the main agent must first choose or create one shared document collection, then pass its collectionId and intended document naming rules in every relevant subagent task/context. Subagents must not independently invent separate collections for the same task. If a subagent needs user input, instruct it to call confirm_options directly and continue from that answer.",
         ));
     }
     if ctx
@@ -3554,7 +4805,7 @@ fn prompt_modules_for_context(ctx: &PromptContext) -> Vec<PromptModule> {
         modules.push(prompt_module(
             "document_policy",
             330,
-            "Use document library tools as a shared workspace for durable or long-form work. Prefer search_documents before read_document. search_documents returns compact snippets and ids; do not read full documents unless exact content is needed. Keep each conversation focused on its active document collection scope: once you create, read, update, or delete documents in a collection, continue using that collection unless the user explicitly redirects to another collection. When document write tools are available, create or choose a relevant collection for complex work and let long outputs live in documents. Return summaries, document ids, and next steps instead of pasting long document bodies into chat. delete_document is destructive and requires confirmation.",
+            "Use document library tools as a shared workspace for durable or long-form work. Reading order is summary first: search_documents or read_document_summary, then read_document mode=chunks with specific chunkIds/heading only when exact source text is needed, and mode=full only when the user explicitly asks for full text or unavoidable full-text work. Keep each conversation focused on its active document collection scope: once you create, read, update, or delete documents in a collection, continue using that collection unless the user explicitly redirects to another collection. When document write tools are available, create or choose a relevant collection for complex work and let long outputs live in documents. For new long documents, first call create_document with only title and short/empty content, then append the body with patch_document in several small op=append chunks; do not put thousands of characters into one create_document or update_document JSON payload. After writing a document, do not read it back or paste its body into chat; return only the document id/title, summary, stats, and useful next steps. For edits to existing long documents, prefer patch_document with exact anchors over update_document so you do not resend the full body. In subagent mode, never create a new collection yourself; use the collectionId assigned by the main agent, or return a concise result stating that the main agent must choose/create the collection before document writes. delete_document is destructive and requires confirmation.",
         ));
     }
     if ctx.enabled_mcp_tools {
@@ -3601,8 +4852,8 @@ fn compose_agent_system_prompt(
     }
     if let Some(agent) = agent {
         parts.push(format!(
-            "You are currently acting as @{} ({}).\n{}",
-            agent.slug, agent.name, agent.prompt
+            "You are currently acting as the named agent \"{}\".\n{}",
+            agent.name, agent.prompt
         ));
     }
     if parts.is_empty() {
@@ -3709,6 +4960,66 @@ mod tests {
         assert_eq!(
             infer_orchestration_intent("deeply analyze and break down this workflow", Some(true)),
             OrchestrationIntent::Complex
+        );
+    }
+
+    #[test]
+    fn auto_continue_triggers_when_output_reaches_token_limit() {
+        let decision = decide_auto_continue(990, Some(1000), 32, "完整的一段话。", None, 0, 3);
+        assert!(decision.should_continue);
+        assert_eq!(decision.reason, "token_limit");
+        assert!(decision.token_limit_hit);
+    }
+
+    #[test]
+    fn auto_continue_triggers_for_structural_incomplete_output() {
+        let decision = decide_auto_continue(
+            120,
+            Some(4000),
+            128,
+            "下面是代码：\n```rust\nfn main() {",
+            None,
+            0,
+            3,
+        );
+        assert!(decision.should_continue);
+        assert_eq!(decision.reason, "semantic_incomplete");
+        assert!(decision.semantic_incomplete);
+    }
+
+    #[test]
+    fn auto_continue_stops_at_configured_max_cycles() {
+        let decision = decide_auto_continue(990, Some(1000), 32, "未完成，", None, 3, 3);
+        assert!(!decision.should_continue);
+        assert_eq!(decision.reason, "max_cycles_reached");
+    }
+
+    #[test]
+    fn auto_continue_stops_for_duplicate_tail() {
+        let text = "第一段。\n第二段，";
+        let previous = normalized_tail_fingerprint(text);
+        let decision =
+            decide_auto_continue(990, Some(1000), 32, text, Some(previous.as_str()), 1, 3);
+        assert!(!decision.should_continue);
+        assert_eq!(decision.reason, "duplicate_tail");
+        assert!(decision.duplicate_tail);
+    }
+
+    #[test]
+    fn auto_continue_prompt_preserves_tail_anchor_and_task_contract() {
+        let prompt = build_auto_continue_prompt("第一段。\n第二段还没写完，", "token_limit");
+        assert!(prompt.contains("不要重复已经输出过的内容"));
+        assert!(prompt.contains("第二段还没写完"));
+        assert!(prompt.contains("长文、作文、报告、方案、小说或文档"));
+    }
+
+    #[test]
+    fn auto_continue_delta_overlap_is_trimmed() {
+        let previous = "四、舌尖上的长安：一座可以吃的";
+        let delta = "一座可以吃的城市\n\n如果要评选中国最好吃的城市";
+        assert_eq!(
+            trim_auto_continue_overlap(previous, delta),
+            "城市\n\n如果要评选中国最好吃的城市"
         );
     }
 }
@@ -4054,6 +5365,7 @@ fn document_activity_action_label_rust(action: &str) -> &'static str {
         "read_document" => "Read document",
         "create_document" => "Create document",
         "update_document" => "Update document",
+        "patch_document" => "Patch document",
         "delete_document" => "Delete document",
         _ => "Document activity",
     }
@@ -4242,6 +5554,10 @@ fn emit_conversation_upserted(app: &AppHandle, conversation: &Conversation) {
     let _ = app.emit("app://conversation-upserted", conversation);
 }
 
+fn emit_conversation_snapshot(app: &AppHandle, snapshot: &ConversationSnapshot) {
+    let _ = app.emit("app://conversation-snapshot", snapshot);
+}
+
 fn emit_conversation_deleted(app: &AppHandle, conversation_id: &str) {
     let _ = app.emit(
         "app://conversation-deleted",
@@ -4274,7 +5590,7 @@ fn summarize_tool_result(result: &Value) -> String {
         text_parts.join("\n")
     }
     .chars()
-    .take(24_000)
+    .take(TOOL_RESULT_PERSIST_MAX_CHARS)
     .collect()
 }
 
@@ -4527,38 +5843,176 @@ async fn provider_list_configs(state: State<'_, AppState>) -> Result<Vec<Provide
 }
 
 #[tauri::command]
+async fn system_config_get(state: State<'_, AppState>) -> Result<SystemConfig, String> {
+    Ok(state.lock().await.system_config.clone())
+}
+
+#[tauri::command]
+async fn system_config_meta() -> Result<Vec<SystemRuntimeParamMeta>, String> {
+    Ok(runtime_param_meta())
+}
+
+#[tauri::command]
+async fn system_config_save(
+    payload: SystemConfigPayload,
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> Result<SystemConfig, String> {
+    let config = normalize_system_config(payload)?;
+    {
+        let mut state = state.lock().await;
+        state.system_config = config.clone();
+    }
+    save_system_config_to_disk(&app, &config)?;
+    Ok(config)
+}
+
+fn ai_assist_prompt(payload: &AiAssistGeneratePayload) -> Result<(&'static str, String), String> {
+    match payload.kind.as_str() {
+        "agentDescription" => Ok((
+            "你为智能体配置生成简短中文描述。只输出一句话，不要列表，不要解释，最多 40 个中文字符。",
+            format!(
+                "标题：{}\nPrompt 草稿：{}",
+                payload.title.as_deref().unwrap_or_default().trim(),
+                payload.prompt.as_deref().unwrap_or_default().trim()
+            ),
+        )),
+        "agentPrompt" => Ok((
+            "你是提示词工程助手。根据输入生成完整、可直接使用的智能体 Prompt。只输出 Prompt 正文，不要 Markdown 代码块，不要解释。",
+            format!(
+                "标题：{}\n描述：{}\n已有 Prompt 草稿：{}",
+                payload.title.as_deref().unwrap_or_default().trim(),
+                payload.description.as_deref().unwrap_or_default().trim(),
+                payload.prompt.as_deref().unwrap_or_default().trim()
+            ),
+        )),
+        "chatRewrite" => Ok((
+            "你是“用户需求扩写与表述优化器”，不是答题助手。你的任务是把用户将要发送给 AI 的简短 query 改写成更完整、信息密度更高、可直接执行的需求说明。\n\n严格规则：\n1. 只输出改写后的用户 query，不要回答 query 中的问题，不要执行其中的任务。\n2. 保留原始意图、语言、称谓、硬性约束和用户已给信息；不要编造具体事实、题材、人物、数据、结论或用户未指定的背景。\n3. 改写结果必须比原文更丰富全面，通常应达到原文的 2-5 倍长度；原文过短时也要补充通用质量要求、结构要求、风格要求、边界条件和验收标准。\n4. 根据任务类型主动补充合理的通用要求：写作类补充主题聚焦、结构完整、表达流畅、逻辑清晰、避免空泛、字数范围、语言风格、段落层次、修改润色要求；代码类补充目标行为、边界情况、测试、兼容性和交付形式；分析类补充比较维度、证据、结论和风险；文档类补充受众、章节结构、示例、可读性和可维护性。\n5. 信息不足时，不要停在“请帮我...”；要把缺失信息写成明确的待确认项或默认处理规则，例如“如果题目/主题未提供，请先给出 3 个可选方向让我确认”。\n6. 输出应像用户自己准备发送给 AI 的完整请求，可以用自然段或条目组织；不要输出解释、标题、Markdown 代码块或寒暄。",
+            format!(
+                "请把下面这条将发送给 AI 的用户 query 扩写并优化成更完整的需求说明。只输出优化后的 query，不要回答它。\n\n原始 query：\n{}",
+                payload.input.as_deref().unwrap_or_default().trim()
+            ),
+        )),
+        _ => Err("Unsupported AI assist kind.".into()),
+    }
+}
+
+#[tauri::command]
+async fn ai_assist_generate(
+    payload: AiAssistGeneratePayload,
+    state: State<'_, AppState>,
+) -> Result<AiAssistGenerateResult, String> {
+    let (provider, model_id, api_key) = {
+        let state = state.lock().await;
+        let provider_id = state
+            .system_config
+            .system_provider_id
+            .as_deref()
+            .ok_or_else(|| "System model is not configured.".to_string())?;
+        let model_id = state
+            .system_config
+            .system_model_id
+            .as_deref()
+            .ok_or_else(|| "System model is not configured.".to_string())?;
+        let provider = state
+            .providers
+            .iter()
+            .find(|provider| provider.id == provider_id)
+            .cloned()
+            .ok_or_else(|| "System provider was not found.".to_string())?;
+        if !provider.enabled {
+            return Err("System provider is disabled.".into());
+        }
+        let model_config = model_config_for_provider_model(&provider, model_id);
+        if !model_config.enabled {
+            return Err("System model is disabled.".into());
+        }
+        let api_key = provider
+            .api_key
+            .clone()
+            .filter(|key| !key.trim().is_empty())
+            .ok_or_else(|| "System provider is missing an API key.".to_string())?;
+        (provider, model_id.to_string(), api_key)
+    };
+    if !is_openai_compatible_provider(&provider) {
+        return Err("System model provider is not supported for AI assist yet.".into());
+    }
+    let (preamble, prompt) = ai_assist_prompt(&payload)?;
+    if prompt.trim().is_empty() {
+        return Err("AI assist input is empty.".into());
+    }
+    let client = openai::CompletionsClient::builder()
+        .api_key(&api_key)
+        .base_url(&provider_base_url(&provider))
+        .build()
+        .map_err(|error| format!("Failed to initialize AI assist client: {error}"))?;
+    let params = resolve_model_params(&provider, &model_id, 0.4, None, Some(1024), Some("normal"));
+    let mut builder = client
+        .agent(model_id.clone())
+        .preamble(preamble)
+        .temperature(params.temperature as f64);
+    if let Some(max_tokens) = params.max_tokens {
+        builder = builder.max_tokens(max_tokens as u64);
+    }
+    if params.disable_thinking {
+        builder = builder.additional_params(json!({
+            "thinking": {
+                "type": "disabled",
+            },
+        }));
+    }
+    let text = builder
+        .build()
+        .prompt(prompt)
+        .await
+        .map_err(|error| format!("AI assist generation failed: {error}"))?
+        .trim()
+        .trim_matches('`')
+        .trim()
+        .to_string();
+    if text.is_empty() {
+        return Err("AI assist returned an empty result.".into());
+    }
+    Ok(AiAssistGenerateResult { text })
+}
+
+#[tauri::command]
 async fn provider_save_config(
     payload: ProviderConfigPayload,
     app: AppHandle,
     state: State<'_, AppState>,
 ) -> Result<ProviderConfig, String> {
-    let mut state = state.lock().await;
     let model_ids = if payload.model_ids.is_empty() {
         vec![payload.default_model.clone()]
     } else {
-        payload.model_ids
+        payload.model_ids.clone()
     };
-    let model_states = model_ids
-        .iter()
-        .map(|model_id| {
-            (
-                model_id.clone(),
-                payload.model_states.get(model_id).copied().unwrap_or(true),
-            )
-        })
-        .collect();
-    let provider = ProviderConfig {
+    let mut provider = normalize_provider_config(ProviderConfig {
         id: payload.id,
         provider_type: payload.provider_type,
         label: payload.label,
         base_url: payload.base_url,
         default_model: payload.default_model.clone(),
         model_ids,
-        model_states,
+        model_states: payload.model_states,
+        model_configs: payload.model_configs,
         enabled: payload.enabled,
         secret_ref: payload.secret_ref,
         api_key: payload.api_key.filter(|key| !key.trim().is_empty()),
-    };
+    });
+    let catalog = current_or_fetch_openrouter_catalog(&app, state.inner())
+        .await
+        .unwrap_or_default();
+    if !catalog.is_empty() {
+        let model_ids = provider.model_ids.clone();
+        for model_id in model_ids {
+            let mut config = model_config_for_provider_model(&provider, &model_id);
+            apply_catalog_to_model_config(&provider, &model_id, &mut config, &catalog, false);
+            provider.model_configs.insert(model_id, config);
+        }
+        provider = normalize_provider_config(provider);
+    }
+    let mut state = state.lock().await;
     if let Some(existing) = state
         .providers
         .iter_mut()
@@ -4569,6 +6023,43 @@ async fn provider_save_config(
         state.providers.push(provider.clone());
     }
     save_providers_to_disk(&app, &state.providers)?;
+    Ok(provider)
+}
+
+#[tauri::command]
+async fn provider_match_model_configs(
+    payload: ProviderConfigPayload,
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> Result<ProviderConfig, String> {
+    let model_ids = if payload.model_ids.is_empty() {
+        vec![payload.default_model.clone()]
+    } else {
+        payload.model_ids.clone()
+    };
+    let mut provider = normalize_provider_config(ProviderConfig {
+        id: payload.id,
+        provider_type: payload.provider_type,
+        label: payload.label,
+        base_url: payload.base_url,
+        default_model: payload.default_model.clone(),
+        model_ids,
+        model_states: payload.model_states,
+        model_configs: payload.model_configs,
+        enabled: payload.enabled,
+        secret_ref: payload.secret_ref,
+        api_key: payload.api_key.filter(|key| !key.trim().is_empty()),
+    });
+    let catalog = current_or_fetch_openrouter_catalog(&app, state.inner()).await?;
+    if !catalog.is_empty() {
+        let model_ids = provider.model_ids.clone();
+        for model_id in model_ids {
+            let mut config = model_config_for_provider_model(&provider, &model_id);
+            apply_catalog_to_model_config(&provider, &model_id, &mut config, &catalog, false);
+            provider.model_configs.insert(model_id, config);
+        }
+        provider = normalize_provider_config(provider);
+    }
     Ok(provider)
 }
 
@@ -4584,6 +6075,103 @@ async fn provider_validate_config(
         .find(|item| item.id == provider_id && item.enabled)
         .map(|provider| format!("{} config is structurally valid", provider.label))
         .ok_or_else(|| "Provider not found or disabled".into())
+}
+
+#[tauri::command]
+async fn openrouter_catalog_refresh(
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> Result<OpenRouterCatalogRefreshResult, String> {
+    let catalog = fetch_openrouter_catalog().await?;
+    let fetched_at = catalog
+        .first()
+        .map(|item| item.fetched_at.clone())
+        .unwrap_or_else(now);
+    let (providers, matched_count, conflict_count, db_path) = {
+        let state_guard = state.lock().await;
+        let (providers, matched_count, conflict_count) =
+            match_providers_with_catalog(&state_guard.providers, &catalog, false);
+        (
+            providers,
+            matched_count,
+            conflict_count,
+            state_guard.db_path.clone(),
+        )
+    };
+    if !db_path.as_os_str().is_empty() {
+        save_openrouter_catalog_db(&db_path, &catalog)?;
+    }
+    {
+        let mut state_guard = state.lock().await;
+        state_guard.openrouter_catalog = catalog.clone();
+        state_guard.providers = providers.clone();
+        save_providers_to_disk(&app, &state_guard.providers)?;
+    }
+    Ok(OpenRouterCatalogRefreshResult {
+        fetched_at,
+        model_count: catalog.len(),
+        matched_count,
+        conflict_count,
+        providers,
+    })
+}
+
+#[tauri::command]
+async fn provider_reset_model_openrouter_defaults(
+    provider_id: String,
+    model_id: String,
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> Result<ProviderConfig, String> {
+    let mut state_guard = state.lock().await;
+    let provider_index = state_guard
+        .providers
+        .iter()
+        .position(|provider| provider.id == provider_id)
+        .ok_or_else(|| "Provider not found.".to_string())?;
+    let mut provider = state_guard.providers[provider_index].clone();
+    let mut config = model_config_for_provider_model(&provider, &model_id);
+    apply_catalog_to_model_config(
+        &provider,
+        &model_id,
+        &mut config,
+        &state_guard.openrouter_catalog,
+        true,
+    );
+    if config.catalog_match_status.as_deref() != Some("matched") {
+        return Err("This model is not uniquely matched to the OpenRouter catalog.".into());
+    }
+    provider.model_configs.insert(model_id, config);
+    provider = normalize_provider_config(provider);
+    state_guard.providers[provider_index] = provider.clone();
+    save_providers_to_disk(&app, &state_guard.providers)?;
+    Ok(provider)
+}
+
+#[tauri::command]
+async fn conversation_usage_summary(
+    conversation_id: String,
+    state: State<'_, AppState>,
+) -> Result<ConversationUsageSummary, String> {
+    let db_path = state.lock().await.db_path.clone();
+    let events = if db_path.as_os_str().is_empty() {
+        state
+            .lock()
+            .await
+            .usage_events_by_conversation_id
+            .get(&conversation_id)
+            .cloned()
+            .unwrap_or_default()
+    } else {
+        let events = load_usage_events_db(&db_path, &conversation_id)?;
+        state
+            .lock()
+            .await
+            .usage_events_by_conversation_id
+            .insert(conversation_id.clone(), events.clone());
+        events
+    };
+    Ok(usage_summary_from_events(&conversation_id, &events))
 }
 
 #[tauri::command]
@@ -4606,9 +6194,14 @@ async fn agent_save(
 ) -> Result<AgentDefinition, String> {
     let timestamp = now();
     let mut agent = payload;
-    agent.slug = sanitize_tool_name(&agent.slug.trim().to_lowercase().replace(' ', "-"));
+    let slug_source = if agent.slug.trim().is_empty() {
+        agent.name.trim()
+    } else {
+        agent.slug.trim()
+    };
+    agent.slug = sanitize_tool_name(&slug_source.to_lowercase().replace(' ', "-"));
     if agent.slug.is_empty() {
-        return Err("Agent slug is required.".into());
+        agent.slug = sanitize_tool_name(&agent.id);
     }
     agent.name = agent.name.trim().to_string();
     if agent.name.is_empty() {
@@ -4630,15 +6223,12 @@ async fn agent_save(
         agent.built_in = existing.built_in;
         agent.created_at = existing.created_at.clone();
     }
-    if let Some(existing) = state
+    if state
         .agents
         .iter()
-        .find(|item| item.slug == agent.slug && item.id != agent.id)
+        .any(|item| item.slug == agent.slug && item.id != agent.id)
     {
-        return Err(format!(
-            "Agent slug '{}' is already used by {}.",
-            agent.slug, existing.name
-        ));
+        agent.slug = format!("{}_{}", agent.slug, compact_entity_id(&agent.id));
     }
     if let Some(existing) = state.agents.iter_mut().find(|item| item.id == agent.id) {
         *existing = agent.clone();
@@ -4809,6 +6399,9 @@ async fn conversation_delete(
         .trace_nodes_by_conversation_id
         .remove(&conversation_id);
     state
+        .usage_events_by_conversation_id
+        .remove(&conversation_id);
+    state
         .conversations
         .retain(|item| item.id != conversation_id);
     if !db_path.as_os_str().is_empty() {
@@ -4818,6 +6411,11 @@ async fn conversation_delete(
             params![conversation_id],
         )
         .map_err(|error| format!("Failed to delete trace nodes: {error}"))?;
+        conn.execute(
+            "DELETE FROM usage_events WHERE conversation_id = ?1",
+            params![conversation_id],
+        )
+        .map_err(|error| format!("Failed to delete usage events: {error}"))?;
         conn.execute(
             "DELETE FROM task_items WHERE conversation_id = ?1",
             params![conversation_id],
@@ -5113,7 +6711,7 @@ async fn document_import(
             id: None,
             collection_id: payload.collection_id,
             title,
-            content,
+            content: Some(content),
             summary: payload.summary,
         },
         "file",
@@ -5496,6 +7094,7 @@ async fn message_retry(
             &snapshot.task_list,
             &snapshot.subagent_runs,
         )?;
+        emit_conversation_snapshot(&app, &snapshot);
     }
 
     chat_run_start(
@@ -5883,11 +7482,40 @@ async fn chat_run_start(
                         .unwrap_or(true)
             })
         })
-        .filter(|item| item.enabled)
+        .filter(|item| {
+            item.enabled && model_config_for_provider_model(item, &model_id_for_messages).enabled
+        })
         .cloned();
     let api_key = provider
         .as_ref()
         .and_then(|provider| provider.api_key.clone());
+    let model_params = provider
+        .as_ref()
+        .map(|provider| {
+            resolve_model_params(
+                provider,
+                &model_id_for_messages,
+                temperature,
+                top_p,
+                max_tokens,
+                None,
+            )
+        })
+        .unwrap_or(ResolvedModelParams {
+            temperature,
+            top_p,
+            max_tokens,
+            disable_thinking: false,
+        });
+    let model_capabilities = provider
+        .as_ref()
+        .map(|provider| resolve_model_capabilities(provider, &model_id_for_messages))
+        .unwrap_or(ResolvedModelCapabilities {
+            context_length: 128_000,
+            max_completion_tokens: None,
+            reserved_output_tokens: default_reserved_output_tokens(),
+            reserved_compression_tokens: default_reserved_compression_tokens(),
+        });
     let state_for_task = state.inner().clone();
     let run_id_for_task = run_id.clone();
     let conversation_id = assistant_message.conversation_id.clone();
@@ -6056,9 +7684,8 @@ async fn chat_run_start(
                     conversation_snapshot.quick_panel_mcp_enabled,
                     history,
                     system_prompt,
-                    temperature,
-                    top_p,
-                    max_tokens,
+                    model_params,
+                    model_capabilities,
                     agent_tool_access,
                     payload.content.clone(),
                     recovering_from_max_turns,
@@ -6604,6 +8231,353 @@ fn should_disable_thinking_for_provider_model(provider: &ProviderConfig, model_i
         || provider_model_is_deepseek_deepthink(provider, model_id)
 }
 
+fn resolve_model_params(
+    provider: &ProviderConfig,
+    model_id: &str,
+    fallback_temperature: f32,
+    fallback_top_p: Option<f32>,
+    fallback_max_tokens: Option<u32>,
+    force_mode: Option<&str>,
+) -> ResolvedModelParams {
+    let config = model_config_for_provider_model(provider, model_id);
+    let requested_mode = force_mode.unwrap_or(config.default_mode.as_str());
+    let mode = if requested_mode == "thinking" && config.thinking_enabled {
+        "thinking"
+    } else if !config.normal_enabled && config.thinking_enabled {
+        "thinking"
+    } else {
+        "normal"
+    };
+    let params = if mode == "thinking" {
+        &config.thinking
+    } else {
+        &config.normal
+    };
+    let provider_forces_disable = should_disable_thinking_for_provider_model(provider, model_id);
+    let disable_thinking = params.disable_thinking.unwrap_or(provider_forces_disable);
+    let requested_temperature = params.temperature.unwrap_or(fallback_temperature);
+    ResolvedModelParams {
+        temperature: normalize_temperature_for_provider_model(
+            provider,
+            model_id,
+            requested_temperature,
+            disable_thinking,
+        ),
+        top_p: params.top_p.or(fallback_top_p),
+        max_tokens: params.max_tokens.or(fallback_max_tokens),
+        disable_thinking,
+    }
+}
+
+fn resolve_model_capabilities(
+    provider: &ProviderConfig,
+    model_id: &str,
+) -> ResolvedModelCapabilities {
+    let config = model_config_for_provider_model(provider, model_id);
+    let context_length = config.context_length.unwrap_or(128_000).max(8_192);
+    let reserved_output_tokens = config
+        .reserved_output_tokens
+        .max(config.max_completion_tokens.unwrap_or(0).min(4096))
+        .max(default_reserved_output_tokens())
+        .min(context_length.saturating_sub(1024).max(1024));
+    let reserved_compression_tokens = config
+        .reserved_compression_tokens
+        .max(default_reserved_compression_tokens())
+        .min(
+            context_length
+                .saturating_sub(reserved_output_tokens)
+                .saturating_sub(1024)
+                .max(1024),
+        );
+    ResolvedModelCapabilities {
+        context_length,
+        max_completion_tokens: config.max_completion_tokens,
+        reserved_output_tokens,
+        reserved_compression_tokens,
+    }
+}
+
+fn usage_event_trace_json(event: &UsageEvent) -> Value {
+    json!({
+        "usageEventId": event.id,
+        "inputTokens": event.input_tokens,
+        "outputTokens": event.output_tokens,
+        "totalTokens": event.total_tokens,
+        "reasoningTokens": event.reasoning_tokens,
+        "cacheReadTokens": event.cache_read_tokens,
+        "cacheWriteTokens": event.cache_write_tokens,
+        "missingUsage": event.missing_usage,
+        "createdAt": event.created_at,
+    })
+}
+
+fn usage_events_trace_summary(events: &[UsageEvent]) -> Value {
+    let summary = usage_summary_from_events(
+        events
+            .first()
+            .map(|event| event.conversation_id.as_str())
+            .unwrap_or_default(),
+        events,
+    );
+    json!({
+        "eventCount": summary.event_count,
+        "missingUsageCount": summary.missing_usage_count,
+        "inputTokens": summary.input_tokens,
+        "outputTokens": summary.output_tokens,
+        "totalTokens": summary.total_tokens,
+        "reasoningTokens": summary.reasoning_tokens,
+        "cacheReadTokens": summary.cache_read_tokens,
+        "cacheWriteTokens": summary.cache_write_tokens,
+        "latestCreatedAt": summary.latest_created_at,
+        "events": events.iter().map(usage_event_trace_json).collect::<Vec<_>>(),
+    })
+}
+
+async fn run_usage_trace_summary(state: &AppState, run_id: &str, conversation_id: &str) -> Value {
+    let events = {
+        let state = state.lock().await;
+        state
+            .usage_events_by_conversation_id
+            .get(conversation_id)
+            .cloned()
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|event| event.run_id == run_id)
+            .collect::<Vec<_>>()
+    };
+    usage_events_trace_summary(&events)
+}
+
+async fn record_usage_event(app: &AppHandle, state: &AppState, event: UsageEvent) {
+    let (db_path, log_path) = {
+        let mut state = state.lock().await;
+        let db_path = state.db_path.clone();
+        let log_path = state.log_path.clone();
+        state
+            .usage_events_by_conversation_id
+            .entry(event.conversation_id.clone())
+            .or_default()
+            .push(event.clone());
+        (db_path, log_path)
+    };
+    if !db_path.as_os_str().is_empty() {
+        if let Err(error) = insert_usage_event_db(&db_path, &event) {
+            write_debug_log(
+                &log_path,
+                "usage_event.save_error",
+                json!({
+                    "conversationId": event.conversation_id,
+                    "runId": event.run_id,
+                    "error": error,
+                }),
+            );
+            return;
+        }
+    }
+    let _ = app.emit("app://usage-updated", event);
+}
+
+fn estimate_text_tokens(content: &str) -> u32 {
+    let chars = content.chars().count() as f64;
+    let words = content.split_whitespace().count() as f64;
+    (chars / 3.6).ceil().max(words * 1.35).max(1.0) as u32
+}
+
+fn estimate_rig_message_tokens(message: &Message) -> u32 {
+    estimate_text_tokens(&message.content).saturating_add(6)
+}
+
+fn estimate_rig_wire_message_tokens(message: &RigMessage) -> u32 {
+    estimate_text_tokens(&format!("{message:?}")).saturating_add(6)
+}
+
+fn document_stats_json(path: &PathBuf, document: &LibraryDocument) -> Value {
+    let chunk_count = open_database(path)
+        .and_then(|conn| {
+            conn.query_row(
+                "SELECT COUNT(*) FROM document_chunks WHERE document_id = ?1",
+                params![document.id],
+                |row| row.get::<_, i64>(0),
+            )
+            .map_err(|error| format!("Failed to count document chunks: {error}"))
+        })
+        .unwrap_or_else(|_| split_document_chunks(&document.content).len() as i64);
+    json!({
+        "charCount": document.content.chars().count(),
+        "lineCount": document.content.lines().count(),
+        "tokenEstimate": estimate_tokens(&document.content),
+        "chunkCount": chunk_count.max(0),
+    })
+}
+
+fn document_stats_detail(path: &PathBuf, document: &LibraryDocument) -> String {
+    let stats = document_stats_json(path, document);
+    let line_count = stats
+        .get("lineCount")
+        .and_then(|value| value.as_u64())
+        .unwrap_or(0);
+    let char_count = stats
+        .get("charCount")
+        .and_then(|value| value.as_u64())
+        .unwrap_or(0);
+    let chunk_count = stats
+        .get("chunkCount")
+        .and_then(|value| value.as_u64())
+        .unwrap_or(0);
+    format!("{line_count} 行，{char_count} 字符，{chunk_count} 个索引块")
+}
+
+fn document_headings_json(path: &PathBuf, document_id: &str) -> Vec<Value> {
+    let Ok(conn) = open_database(path) else {
+        return Vec::new();
+    };
+    let Ok(mut stmt) = conn.prepare(
+        "SELECT id, position, heading, token_estimate FROM document_chunks WHERE document_id = ?1 ORDER BY position ASC",
+    ) else {
+        return Vec::new();
+    };
+    let Ok(rows) = stmt.query_map(params![document_id], |row| {
+        Ok(json!({
+            "chunkId": row.get::<_, String>(0)?,
+            "position": row.get::<_, i64>(1)?,
+            "heading": row.get::<_, Option<String>>(2)?,
+            "tokenEstimate": row.get::<_, i64>(3)?,
+        }))
+    }) else {
+        return Vec::new();
+    };
+    rows.filter_map(Result::ok).collect()
+}
+
+fn document_summary_for_llm(path: &PathBuf, document: &LibraryDocument) -> Value {
+    let headings = document_headings_json(path, &document.id);
+    json!({
+        "documentId": document.id,
+        "collectionId": document.collection_id,
+        "title": document.title,
+        "mode": "summary",
+        "summary": document.summary.clone().unwrap_or_else(|| document_summary(&document.content)),
+        "stats": document_stats_json(path, document),
+        "headings": headings,
+        "note": "Use read_document with mode=chunks and specific chunkIds or heading only if exact source text is needed. Avoid mode=full unless the user explicitly asks for the full text."
+    })
+}
+
+fn build_context_compaction_summary(
+    removed: &[Message],
+    retained_count: usize,
+    budget: u32,
+    before_tokens: u32,
+) -> String {
+    let user_count = removed
+        .iter()
+        .filter(|message| message.role == "user")
+        .count();
+    let assistant_count = removed
+        .iter()
+        .filter(|message| message.role == "assistant")
+        .count();
+    let highlights = removed
+        .iter()
+        .filter(|message| matches!(message.role.as_str(), "user" | "assistant"))
+        .take(18)
+        .map(|message| {
+            let role = if message.role == "user" {
+                "用户"
+            } else {
+                "助手"
+            };
+            format!("- {role}: {}", preview(message.content.trim(), 220))
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    format!(
+        "上下文已自动压缩。\n\n压缩原因：历史上下文估算 {before_tokens} tokens，超过当前模型输入预算 {budget} tokens。\n\n压缩范围：较早的 {user_count} 条用户消息与 {assistant_count} 条助手消息已合并为摘要；最近 {retained_count} 条消息保留原文。\n\n摘要：\n{}",
+        if highlights.trim().is_empty() {
+            "- 较早消息没有可提取的文本内容。".into()
+        } else {
+            highlights
+        }
+    )
+}
+
+fn is_context_compaction_message(message: &Message) -> bool {
+    message.role == "internal" && message.content.starts_with("上下文已自动压缩。")
+}
+
+fn compact_history_for_context(
+    history: Vec<Message>,
+    preamble: &str,
+    current_prompt: &str,
+    capabilities: &ResolvedModelCapabilities,
+    latest_real_input_tokens: Option<u64>,
+) -> (Vec<Message>, Option<String>, u32, u32) {
+    let input_budget = capabilities
+        .context_length
+        .saturating_sub(capabilities.reserved_output_tokens)
+        .saturating_sub(capabilities.reserved_compression_tokens)
+        .max(1024);
+    let fixed_tokens = estimate_text_tokens(preamble)
+        .saturating_add(estimate_text_tokens(current_prompt))
+        .saturating_add(512);
+    let history_tokens = history
+        .iter()
+        .map(estimate_rig_message_tokens)
+        .fold(0_u32, u32::saturating_add);
+    let before_tokens = fixed_tokens.saturating_add(history_tokens);
+    let real_input_over_budget = latest_real_input_tokens
+        .and_then(|tokens| u32::try_from(tokens).ok())
+        .is_some_and(|tokens| tokens >= input_budget);
+    if !real_input_over_budget && (before_tokens <= input_budget || history.len() <= 10) {
+        return (history, None, input_budget, before_tokens);
+    }
+
+    let retain_count = history.len().min(8);
+    let split_at = history.len().saturating_sub(retain_count);
+    let removed = history[..split_at].to_vec();
+    let retained = history[split_at..].to_vec();
+    let summary =
+        build_context_compaction_summary(&removed, retain_count, input_budget, before_tokens);
+    let summary_message = Message {
+        id: id("msg"),
+        conversation_id: removed
+            .first()
+            .map(|message| message.conversation_id.clone())
+            .or_else(|| {
+                retained
+                    .first()
+                    .map(|message| message.conversation_id.clone())
+            })
+            .unwrap_or_default(),
+        run_id: None,
+        sequence: removed
+            .last()
+            .map(|message| message.sequence)
+            .unwrap_or_default()
+            .saturating_add(1),
+        role: "assistant".into(),
+        content: summary.clone(),
+        status: "done".into(),
+        provider_id: retained
+            .last()
+            .or_else(|| removed.last())
+            .map(|message| message.provider_id.clone())
+            .unwrap_or_default(),
+        model_id: retained
+            .last()
+            .or_else(|| removed.last())
+            .map(|message| message.model_id.clone())
+            .unwrap_or_default(),
+        token_usage: None,
+        error: None,
+        turn_boundary: true,
+        tool_intro: false,
+    };
+    let mut compacted = vec![summary_message];
+    compacted.extend(retained);
+    (compacted, Some(summary), input_budget, before_tokens)
+}
+
 fn clean_generated_title(value: &str) -> Option<String> {
     let title = value
         .lines()
@@ -6657,15 +8631,25 @@ async fn generate_conversation_title(
         }
     };
 
-    let disable_thinking = should_disable_thinking_for_provider_model(&provider, &model_id);
-    let effective_temperature =
-        normalize_temperature_for_provider_model(&provider, &model_id, 0.2, disable_thinking);
+    let (title_max_tokens, model_params) = {
+        let state = state.lock().await;
+        (
+            system_number(
+                &state.system_config,
+                "title.maxTokens",
+                TITLE_GENERATION_MAX_TOKENS as f64,
+            )
+            .round()
+            .clamp(8.0, 256.0) as u32,
+            resolve_model_params(&provider, &model_id, 0.2, None, None, Some("normal")),
+        )
+    };
     let mut builder = client
         .agent(model_id.clone())
         .preamble("为用户的第一条消息生成一个简短、自然的会话标题。只输出标题本身，不要引号，不要解释，不要标点结尾。标题最多 16 个中文字符或 8 个英文单词。")
-        .temperature(effective_temperature as f64)
-        .max_tokens(32);
-    if disable_thinking {
+        .temperature(model_params.temperature as f64)
+        .max_tokens(title_max_tokens as u64);
+    if model_params.disable_thinking {
         builder = builder.additional_params(json!({
             "thinking": {
                 "type": "disabled",
@@ -7238,10 +9222,12 @@ impl ToolDyn for DocumentLibraryRigTool {
         match self.kind {
             DocumentToolKind::ListCollections => "list_document_collections",
             DocumentToolKind::SearchDocuments => "search_documents",
+            DocumentToolKind::ReadDocumentSummary => "read_document_summary",
             DocumentToolKind::ReadDocument => "read_document",
             DocumentToolKind::CreateCollection => "create_document_collection",
             DocumentToolKind::CreateDocument => "create_document",
             DocumentToolKind::UpdateDocument => "update_document",
+            DocumentToolKind::PatchDocument => "patch_document",
             DocumentToolKind::DeleteDocument => "delete_document",
         }
         .into()
@@ -7271,13 +9257,29 @@ impl ToolDyn for DocumentLibraryRigTool {
                 ),
                 DocumentToolKind::ReadDocument => (
                     "read_document",
-                    "Read a document in a token-controlled way. Reading documents outside this conversation's active document collection scope is blocked to avoid cross-project contamination. Prefer mode summary or chunks before full.",
+                    "Read a document in a token-controlled way. Default to summary. Prefer summary first, then chunks with specific chunkIds or heading. Use full only when the user explicitly asks for the full text or exact full-text work is unavoidable.",
                     json!({
                         "type": "object",
                         "properties": {
                             "documentId": { "type": "string" },
                             "mode": { "type": "string", "enum": ["summary", "chunks", "full"] },
-                            "maxChars": { "type": "integer", "minimum": 200, "maximum": 12000 }
+                            "maxChars": { "type": "integer", "minimum": 200, "maximum": 12000 },
+                            "chunkIds": { "type": "array", "items": { "type": "string" }, "description": "Specific chunk ids to read when mode=chunks." },
+                            "heading": { "type": "string", "description": "Heading text filter when mode=chunks." },
+                            "offset": { "type": "integer", "minimum": 0 },
+                            "limit": { "type": "integer", "minimum": 1, "maximum": 12 }
+                        },
+                        "required": ["documentId"],
+                        "additionalProperties": false
+                    }),
+                ),
+                DocumentToolKind::ReadDocumentSummary => (
+                    "read_document_summary",
+                    "Get a compact document summary, headings, and statistics without returning body text. Use this before reading document chunks or full content.",
+                    json!({
+                        "type": "object",
+                        "properties": {
+                            "documentId": { "type": "string" }
                         },
                         "required": ["documentId"],
                         "additionalProperties": false
@@ -7299,22 +9301,25 @@ impl ToolDyn for DocumentLibraryRigTool {
                 ),
                 DocumentToolKind::CreateDocument => (
                     "create_document",
-                    "Create a Markdown/plain-text document in a collection. Use by default for durable long-form outputs. The chat UI records the action but does not show the full content.",
+                    "Create a Markdown/plain-text document in a collection. For long-form outputs, create the document with empty or short placeholder content first, then use patch_document append operations in chunks instead of sending the full body here.",
                     json!({
                         "type": "object",
                         "properties": {
                             "collectionId": { "type": "string" },
                             "title": { "type": "string" },
-                            "content": { "type": "string" },
+                            "content": {
+                                "type": "string",
+                                "description": "Optional initial content. Keep this short; for long content, omit or use an empty string and append chunks with patch_document."
+                            },
                             "summary": { "type": "string" }
                         },
-                        "required": ["collectionId", "title", "content"],
+                        "required": ["collectionId", "title"],
                         "additionalProperties": false
                     }),
                 ),
                 DocumentToolKind::UpdateDocument => (
                     "update_document",
-                    "Update an existing Markdown/plain-text document. Use for durable shared work products when non-destructive. The chat UI records the action but does not show the full content.",
+                    "Replace an existing Markdown/plain-text document with full content. Prefer patch_document for small edits to long documents.",
                     json!({
                         "type": "object",
                         "properties": {
@@ -7325,6 +9330,53 @@ impl ToolDyn for DocumentLibraryRigTool {
                             "summary": { "type": "string" }
                         },
                         "required": ["id", "collectionId", "title", "content"],
+                        "additionalProperties": false
+                    }),
+                ),
+                DocumentToolKind::PatchDocument => (
+                    "patch_document",
+                    "Patch an existing document with small exact-text operations. For long-form generation, append content in multiple chunks with op=append instead of sending one huge create_document/update_document JSON payload. Each target must match exactly for non-append operations.",
+                    json!({
+                        "type": "object",
+                        "properties": {
+                            "documentId": { "type": "string" },
+                            "title": { "type": "string", "description": "Optional new title." },
+                            "summary": { "type": "string", "description": "Optional new summary. If omitted, a summary is regenerated from patched content." },
+                            "operations": {
+                                "type": "array",
+                                "minItems": 1,
+                                "maxItems": 50,
+                                "items": {
+                                    "type": "object",
+                                    "properties": {
+                                        "op": {
+                                            "type": "string",
+                                            "enum": ["replace", "insertBefore", "insertAfter", "append", "prepend"]
+                                        },
+                                        "target": {
+                                            "type": "string",
+                                            "description": "Exact text anchor for replace/insertBefore/insertAfter."
+                                        },
+                                        "replacement": {
+                                            "type": "string",
+                                            "description": "Replacement text for replace."
+                                        },
+                                        "text": {
+                                            "type": "string",
+                                            "description": "Inserted text for insertBefore/insertAfter/append/prepend."
+                                        },
+                                        "occurrence": {
+                                            "type": "integer",
+                                            "minimum": 1,
+                                            "description": "1-based match index when target appears multiple times."
+                                        }
+                                    },
+                                    "required": ["op"],
+                                    "additionalProperties": false
+                                }
+                            }
+                        },
+                        "required": ["documentId", "operations"],
                         "additionalProperties": false
                     }),
                 ),
@@ -7471,8 +9523,8 @@ async fn run_document_tool(tool: &DocumentLibraryRigTool, args: &str) -> Result<
             Ok(serde_json::to_string_pretty(&json!({ "results": results }))
                 .unwrap_or_else(|_| "{}".into()))
         }
-        DocumentToolKind::ReadDocument => {
-            let input: DocumentReadInput = serde_json::from_str(args)
+        DocumentToolKind::ReadDocumentSummary | DocumentToolKind::ReadDocument => {
+            let mut input: DocumentReadInput = serde_json::from_str(args)
                 .map_err(|error| format!("Invalid document read payload: {error}"))?;
             let document = load_document_db(&db_path, &input.document_id)?
                 .ok_or_else(|| "Document not found.".to_string())?;
@@ -7489,25 +9541,78 @@ async fn run_document_tool(tool: &DocumentLibraryRigTool, args: &str) -> Result<
                 .to_string());
             }
             let collection = load_document_collection_db(&db_path, &document.collection_id)?;
+            if matches!(tool.kind, DocumentToolKind::ReadDocumentSummary) {
+                input.mode = Some("summary".into());
+            }
+            let requested_mode = input.mode.clone().unwrap_or_else(|| "summary".into());
+            if requested_mode == "full"
+                && document_written_in_run(&tool.state, &tool.ctx.run_id, &document.id).await
+            {
+                input.mode = Some("summary".into());
+            }
             let mode = input.mode.clone().unwrap_or_else(|| "summary".into());
-            let result = read_document_for_llm_db(&db_path, input)?;
+            let default_max_chars = {
+                let state = tool.state.lock().await;
+                system_number(
+                    &state.system_config,
+                    "document.read.maxChars",
+                    DOCUMENT_READ_DEFAULT_MAX_CHARS as f64,
+                )
+                .round()
+                .clamp(200.0, 12000.0) as usize
+            };
+            let result = read_document_for_llm_db(&db_path, input, default_max_chars)?;
             let activity = document_activity(
                 &tool.ctx,
                 &message_id,
                 &tool.source,
                 tool.subagent_run_id.clone(),
                 tool.subagent_name.clone(),
-                "read_document",
+                if matches!(tool.kind, DocumentToolKind::ReadDocumentSummary) {
+                    "read_document_summary"
+                } else {
+                    "read_document"
+                },
                 "done",
                 collection.as_ref(),
                 Some(&document),
-                Some(format!("已读取文档，模式：{mode}。")),
+                Some(if requested_mode == "full" && mode == "summary" {
+                    "已读取文档摘要；同一轮刚写入的文档不会再读取全文。".into()
+                } else {
+                    format!("已读取文档，模式：{mode}。")
+                }),
                 None,
             );
             save_document_activity_update(&tool.app, &tool.state, &tool.ctx, activity).await?;
             Ok(serde_json::to_string_pretty(&result).unwrap_or_else(|_| "{}".into()))
         }
         DocumentToolKind::CreateCollection => {
+            if tool.source == "subagent" {
+                let message = "Subagents cannot create document collections. Ask the main agent to choose or create one shared collection for the task and pass its collectionId before writing documents.";
+                let activity = document_activity(
+                    &tool.ctx,
+                    &message_id,
+                    &tool.source,
+                    tool.subagent_run_id.clone(),
+                    tool.subagent_name.clone(),
+                    "create_collection",
+                    "error",
+                    None,
+                    None,
+                    Some(
+                        "Blocked subagent collection creation to avoid duplicate collections."
+                            .into(),
+                    ),
+                    Some(message.into()),
+                );
+                save_document_activity_update(&tool.app, &tool.state, &tool.ctx, activity).await?;
+                return Ok(serde_json::to_string_pretty(&json!({
+                    "blocked": true,
+                    "reason": "subagent_collection_creation_blocked",
+                    "message": message
+                }))
+                .unwrap_or_else(|_| "{}".into()));
+            }
             let input: DocumentCollectionPayload = serde_json::from_str(args)
                 .map_err(|error| format!("Invalid collection payload: {error}"))?;
             let collection = save_document_collection_db(&db_path, input)?;
@@ -7560,7 +9665,10 @@ async fn run_document_tool(tool: &DocumentLibraryRigTool, args: &str) -> Result<
                 "done",
                 collection.as_ref(),
                 Some(&document),
-                Some("已写入文档库，正文不在对话卡片中展示。".into()),
+                Some(format!(
+                    "已写入文档库，{}；正文不在对话卡片中展示。",
+                    document_stats_detail(&db_path, &document)
+                )),
                 None,
             );
             save_document_activity_update(&tool.app, &tool.state, &tool.ctx, activity).await?;
@@ -7570,7 +9678,52 @@ async fn run_document_tool(tool: &DocumentLibraryRigTool, args: &str) -> Result<
                     "collectionId": document.collection_id,
                     "title": document.title,
                     "summary": document.summary,
-                    "updatedAt": document.updated_at
+                    "updatedAt": document.updated_at,
+                    "stats": document_stats_json(&db_path, &document)
+                }
+            }))
+            .unwrap_or_else(|_| "{}".into()))
+        }
+        DocumentToolKind::PatchDocument => {
+            let input: DocumentPatchPayload = serde_json::from_str(args)
+                .map_err(|error| format!("Invalid document patch payload: {error}"))?;
+            let existing = load_document_db(&db_path, &input.document_id)?
+                .ok_or_else(|| "Document not found.".to_string())?;
+            if !collection_allowed_by_scope(&active_scope, &existing.collection_id) {
+                return Ok(document_scope_blocked_response(&existing.collection_id));
+            }
+            let (document, operation_count) = patch_library_document_db(&db_path, input)?;
+            let collection = load_document_collection_db(&db_path, &document.collection_id)?;
+            let mut stats = document_stats_json(&db_path, &document);
+            if let Some(object) = stats.as_object_mut() {
+                object.insert("patchOperations".into(), json!(operation_count));
+            }
+            let activity = document_activity(
+                &tool.ctx,
+                &message_id,
+                &tool.source,
+                tool.subagent_run_id.clone(),
+                tool.subagent_name.clone(),
+                "patch_document",
+                "done",
+                collection.as_ref(),
+                Some(&document),
+                Some(format!(
+                    "已应用 {operation_count} 个补丁操作，{}。",
+                    document_stats_detail(&db_path, &document)
+                )),
+                None,
+            );
+            save_document_activity_update(&tool.app, &tool.state, &tool.ctx, activity).await?;
+            Ok(serde_json::to_string_pretty(&json!({
+                "document": {
+                    "id": document.id,
+                    "collectionId": document.collection_id,
+                    "title": document.title,
+                    "summary": document.summary,
+                    "updatedAt": document.updated_at,
+                    "patchOperations": operation_count,
+                    "stats": stats
                 }
             }))
             .unwrap_or_else(|_| "{}".into()))
@@ -7660,15 +9813,21 @@ fn is_document_library_tool_name(name: &str) -> bool {
         name,
         "list_document_collections"
             | "search_documents"
+            | "read_document_summary"
             | "read_document"
             | "create_document_collection"
             | "create_document"
             | "update_document"
+            | "patch_document"
             | "delete_document"
     )
 }
 
-fn should_auto_continue_for_output_limit(output_tokens: u64, max_tokens: Option<u32>) -> bool {
+fn should_auto_continue_for_output_limit(
+    output_tokens: u64,
+    max_tokens: Option<u32>,
+    token_margin: u64,
+) -> bool {
     let Some(max_tokens) = max_tokens else {
         return false;
     };
@@ -7676,7 +9835,155 @@ fn should_auto_continue_for_output_limit(output_tokens: u64, max_tokens: Option<
     if max_tokens == 0 {
         return false;
     }
-    output_tokens >= max_tokens.saturating_sub(16)
+    output_tokens >= max_tokens.saturating_sub(token_margin)
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct AutoContinueDecision {
+    should_continue: bool,
+    reason: &'static str,
+    token_limit_hit: bool,
+    semantic_incomplete: bool,
+    duplicate_tail: bool,
+}
+
+fn normalized_tail_fingerprint(text: &str) -> String {
+    let tail = tail_chars(text, 600);
+    tail.split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .to_lowercase()
+}
+
+fn tail_chars(text: &str, max_chars: usize) -> String {
+    let chars = text.chars().collect::<Vec<_>>();
+    let start = chars.len().saturating_sub(max_chars);
+    chars[start..].iter().collect()
+}
+
+fn trim_auto_continue_overlap(previous_tail: &str, delta: &str) -> String {
+    if previous_tail.is_empty() || delta.is_empty() {
+        return delta.to_string();
+    }
+    let previous_chars = previous_tail.chars().collect::<Vec<_>>();
+    let delta_chars = delta.chars().collect::<Vec<_>>();
+    let max_overlap = previous_chars.len().min(delta_chars.len()).min(300);
+    for size in (3..=max_overlap).rev() {
+        let previous_suffix = previous_chars[previous_chars.len() - size..]
+            .iter()
+            .collect::<String>();
+        let delta_prefix = delta_chars[..size].iter().collect::<String>();
+        if previous_suffix == delta_prefix {
+            return delta_chars[size..].iter().collect();
+        }
+    }
+    delta.to_string()
+}
+
+fn is_heading_only_line(line: &str) -> bool {
+    let trimmed = line.trim();
+    if !trimmed.starts_with('#') {
+        return false;
+    }
+    let without_hashes = trimmed.trim_start_matches('#').trim();
+    !without_hashes.is_empty() && without_hashes.chars().count() <= 80
+}
+
+fn is_list_marker_only(line: &str) -> bool {
+    let trimmed = line.trim();
+    if matches!(trimmed, "-" | "*" | "+" | "•") {
+        return true;
+    }
+    let marker = trimmed.trim_end_matches('.');
+    !marker.is_empty() && marker.chars().all(|ch| ch.is_ascii_digit())
+}
+
+fn response_looks_semantically_incomplete(text: &str) -> bool {
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+
+    if trimmed.matches("```").count() % 2 == 1 {
+        return true;
+    }
+
+    if let Some(last_line) = trimmed.lines().rev().find(|line| !line.trim().is_empty()) {
+        if is_heading_only_line(last_line) || is_list_marker_only(last_line) {
+            return true;
+        }
+    }
+
+    let Some(last_char) = trimmed.chars().last() else {
+        return false;
+    };
+    matches!(
+        last_char,
+        ',' | '，'
+            | '、'
+            | ':'
+            | '：'
+            | ';'
+            | '；'
+            | '('
+            | '（'
+            | '['
+            | '【'
+            | '{'
+            | '“'
+            | '"'
+            | '\''
+            | '-'
+            | '—'
+    )
+}
+
+fn decide_auto_continue(
+    output_tokens: u64,
+    max_tokens: Option<u32>,
+    token_margin: u64,
+    response_text: &str,
+    previous_tail_fingerprint: Option<&str>,
+    auto_continue_count: u8,
+    max_cycles: u8,
+) -> AutoContinueDecision {
+    let token_limit_hit =
+        should_auto_continue_for_output_limit(output_tokens, max_tokens, token_margin);
+    let semantic_incomplete = response_looks_semantically_incomplete(response_text);
+    let current_tail_fingerprint = normalized_tail_fingerprint(response_text);
+    let duplicate_tail = previous_tail_fingerprint
+        .filter(|previous| !previous.is_empty() && !current_tail_fingerprint.is_empty())
+        .is_some_and(|previous| previous == current_tail_fingerprint);
+    let under_limit = auto_continue_count < max_cycles;
+    let should_continue =
+        under_limit && !duplicate_tail && (token_limit_hit || semantic_incomplete);
+    let reason = if duplicate_tail {
+        "duplicate_tail"
+    } else if !under_limit {
+        "max_cycles_reached"
+    } else if token_limit_hit {
+        "token_limit"
+    } else if semantic_incomplete {
+        "semantic_incomplete"
+    } else {
+        "complete"
+    };
+
+    AutoContinueDecision {
+        should_continue,
+        reason,
+        token_limit_hit,
+        semantic_incomplete,
+        duplicate_tail,
+    }
+}
+
+fn build_auto_continue_prompt(previous_text: &str, reason: &str) -> String {
+    let tail = tail_chars(previous_text, 1500);
+    format!(
+        "继续完成上一条回复。\n\n续写原因：{reason}\n\n续写要求：\n- 从断点自然接着写，不要重复已经输出过的内容。\n- 不要解释这是续写，不要总结，不要缩写原任务。\n- 保持上一条回复的语言、格式、标题层级、编号和写作风格。\n- 如果上一条回复在代码块、列表、JSON、表格或章节中断，先从该结构的断点继续并保持结构闭合。\n- 如果原任务要求长文、作文、报告、方案、小说或文档，继续扩展实质内容，补足细节、论证、例子和过渡。\n\n上一条回复尾部锚点：\n<<<\n{tail}\n>>>"
+    )
 }
 
 fn validate_subagent_tasks(tasks: &[DelegateSubagentTaskInput]) -> Result<Vec<String>, String> {
@@ -7979,6 +10286,23 @@ async fn save_document_activity_update(
     Ok(activity)
 }
 
+async fn document_written_in_run(state: &AppState, run_id: &str, document_id: &str) -> bool {
+    let state = state.lock().await;
+    state
+        .document_activities_by_conversation_id
+        .values()
+        .flatten()
+        .any(|activity| {
+            activity.run_id.as_deref() == Some(run_id)
+                && activity.document_id.as_deref() == Some(document_id)
+                && activity.status == "done"
+                && matches!(
+                    activity.action.as_str(),
+                    "create_document" | "update_document" | "patch_document"
+                )
+        })
+}
+
 fn document_activity(
     snapshot: &RunContextSnapshot,
     message_id: &str,
@@ -8079,6 +10403,25 @@ async fn run_subagent_batch_tool(
     for run in &runs {
         save_subagent_run_update(&tool.app, &tool.state, "subagent.created", run).await?;
     }
+    let (subagent_max_turns, subagent_result_max_chars) = {
+        let state = tool.state.lock().await;
+        (
+            system_number(
+                &state.system_config,
+                "subagent.maxTurns",
+                SUBAGENT_MAX_TURNS as f64,
+            )
+            .round()
+            .clamp(1.0, 200.0) as usize,
+            system_number(
+                &state.system_config,
+                "persistence.subagentResultMaxChars",
+                SUBAGENT_RESULT_PERSIST_MAX_CHARS as f64,
+            )
+            .round()
+            .clamp(1000.0, 100000.0) as usize,
+        )
+    };
 
     let mut completed = HashSet::new();
     let mut failed = HashSet::new();
@@ -8184,7 +10527,9 @@ async fn run_subagent_batch_tool(
             let model_id = tool.ctx.model_id.clone();
             let temperature = tool.temperature;
             let max_tokens = tool.max_tokens;
-            let disable_thinking = should_disable_thinking_for_provider_model(&provider, &model_id);
+            let disable_thinking = tool.disable_thinking
+                || should_disable_thinking_for_provider_model(&provider, &model_id);
+            let subagent_max_turns = subagent_max_turns;
             let app = tool.app.clone();
             let state = tool.state.clone();
             let ctx = tool.ctx.clone();
@@ -8235,6 +10580,7 @@ async fn run_subagent_batch_tool(
                     for kind in [
                         DocumentToolKind::ListCollections,
                         DocumentToolKind::SearchDocuments,
+                        DocumentToolKind::ReadDocumentSummary,
                         DocumentToolKind::ReadDocument,
                     ] {
                         if let Err(error) = tool_server_handle
@@ -8260,9 +10606,9 @@ async fn run_subagent_batch_tool(
                 }
                 if access == "all" {
                     for kind in [
-                        DocumentToolKind::CreateCollection,
                         DocumentToolKind::CreateDocument,
                         DocumentToolKind::UpdateDocument,
+                        DocumentToolKind::PatchDocument,
                         DocumentToolKind::DeleteDocument,
                     ] {
                         if let Err(error) = tool_server_handle
@@ -8290,7 +10636,7 @@ async fn run_subagent_batch_tool(
                     .agent(model_id)
                     .preamble(&preamble)
                     .temperature(temperature as f64)
-                    .default_max_turns(SUBAGENT_MAX_TURNS);
+                    .default_max_turns(subagent_max_turns);
                 if let Some(max_tokens) = max_tokens {
                     builder = builder.max_tokens(max_tokens.min(4096) as u64);
                 }
@@ -8314,7 +10660,8 @@ async fn run_subagent_batch_tool(
             match result {
                 Ok(result) => {
                     runs[index].status = "done".into();
-                    runs[index].result = Some(result.chars().take(24_000).collect());
+                    runs[index].result =
+                        Some(result.chars().take(subagent_result_max_chars).collect());
                     runs[index].finished_at = Some(now());
                     completed.insert(runs[index].id.clone());
                     save_subagent_run_update(
@@ -8536,7 +10883,27 @@ where
         let hook = self.clone();
         let prompt_preview = preview(&format!("{prompt:?}"), 4_000);
         let history_length = history.len();
+        let estimated_turn_input_tokens =
+            history.iter().map(estimate_rig_wire_message_tokens).fold(
+                estimate_rig_wire_message_tokens(prompt),
+                u32::saturating_add,
+            );
         async move {
+            if estimated_turn_input_tokens >= hook.context_input_budget {
+                write_app_debug_log(
+                    &hook.app,
+                    "model.turn.context_over_budget",
+                    json!({
+                        "conversationId": &hook.ctx.conversation_id,
+                        "conversationTitle": &hook.ctx.conversation_title,
+                        "runId": &hook.ctx.run_id,
+                        "modelId": &hook.ctx.model_id,
+                        "estimatedTurnInputTokens": estimated_turn_input_tokens,
+                        "inputBudget": hook.context_input_budget,
+                        "historyLength": history_length,
+                    }),
+                );
+            }
             {
                 let state = hook.hook_state.lock().await;
                 if state.current_model_trace_node_id.is_some() {
@@ -8587,6 +10954,8 @@ where
                     Some(json!({
                         "prompt": prompt_preview,
                         "historyLength": history_length,
+                        "estimatedTurnInputTokens": estimated_turn_input_tokens,
+                        "inputBudget": hook.context_input_budget,
                     })),
                     None,
                     None,
@@ -8615,7 +10984,7 @@ where
         let hook = self.clone();
         let delta = text_delta.to_string();
         async move {
-            let message_id = {
+            let (message_id, delta) = {
                 let needs_followup = {
                     let state = hook.hook_state.lock().await;
                     state.needs_followup_message
@@ -8639,8 +11008,16 @@ where
                 }
                 let mut state = hook.hook_state.lock().await;
                 state.current_assistant_has_text = true;
-                state.current_assistant_message_id.clone()
+                let delta = if let Some(anchor) = state.auto_continue_tail_anchor.take() {
+                    trim_auto_continue_overlap(&anchor, &delta)
+                } else {
+                    delta
+                };
+                (state.current_assistant_message_id.clone(), delta)
             };
+            if delta.is_empty() {
+                return HookAction::cont();
+            }
             if let Err(error) = emit_delta(
                 &hook.app,
                 &hook.state,
@@ -9455,7 +11832,17 @@ async fn wait_for_tool_approval(
         },
     );
 
-    let approved = tokio::time::timeout(Duration::from_secs(120), receiver)
+    let approval_timeout_secs = {
+        let state = state.lock().await;
+        system_number(
+            &state.system_config,
+            "approval.timeoutSecs",
+            APPROVAL_WAIT_TIMEOUT_SECS as f64,
+        )
+        .round()
+        .clamp(10.0, 3600.0) as u64
+    };
+    let approved = tokio::time::timeout(Duration::from_secs(approval_timeout_secs), receiver)
         .await
         .map_err(|_| "Tool approval timed out.".to_string())?
         .map_err(|_| "Tool approval channel closed.".to_string())?;
@@ -9554,9 +11941,8 @@ async fn stream_rig_openai_compatible(
     quick_panel_mcp_enabled: Option<bool>,
     history: Vec<Message>,
     system_prompt: Option<String>,
-    temperature: f32,
-    _top_p: Option<f32>,
-    max_tokens: Option<u32>,
+    model_params: ResolvedModelParams,
+    model_capabilities: ResolvedModelCapabilities,
     agent_tool_access: String,
     prompt: String,
     recovering_from_max_turns: bool,
@@ -9593,13 +11979,12 @@ async fn stream_rig_openai_compatible(
         "readOnly" => mcp_tools.retain(|tool| tool.summary.read_only_hint.unwrap_or(false)),
         _ => {}
     }
-    let disable_thinking = should_disable_thinking_for_provider_model(&provider, &model_id);
-    let effective_temperature = normalize_temperature_for_provider_model(
-        &provider,
-        &model_id,
-        temperature,
-        disable_thinking,
-    );
+    let effective_temperature = model_params.temperature;
+    let max_tokens = model_params
+        .max_tokens
+        .or(model_capabilities.max_completion_tokens)
+        .map(|value| value.min(model_capabilities.reserved_output_tokens));
+    let disable_thinking = model_params.disable_thinking;
     let hook_state = Arc::new(Mutex::new(RigHookState {
         current_assistant_message_id: message_id.clone(),
         ..RigHookState::default()
@@ -9617,8 +12002,8 @@ async fn stream_rig_openai_compatible(
             "quickPanelMcpEnabled": quick_panel_mcp_enabled,
             "historyLen": history.len(),
             "mcpToolCount": mcp_tools.len(),
-            "requestedTemperature": temperature,
             "effectiveTemperature": effective_temperature,
+            "topP": model_params.top_p,
             "disableThinking": disable_thinking,
             "orchestrationIntent": format!("{:?}", snapshot.orchestration_intent),
             "promptLen": prompt.len(),
@@ -9669,6 +12054,7 @@ async fn stream_rig_openai_compatible(
         for kind in [
             DocumentToolKind::ListCollections,
             DocumentToolKind::SearchDocuments,
+            DocumentToolKind::ReadDocumentSummary,
             DocumentToolKind::ReadDocument,
         ] {
             tool_server_handle
@@ -9694,6 +12080,7 @@ async fn stream_rig_openai_compatible(
             DocumentToolKind::CreateCollection,
             DocumentToolKind::CreateDocument,
             DocumentToolKind::UpdateDocument,
+            DocumentToolKind::PatchDocument,
             DocumentToolKind::DeleteDocument,
         ] {
             tool_server_handle
@@ -9725,6 +12112,7 @@ async fn stream_rig_openai_compatible(
                 system_prompt: system_prompt.clone(),
                 temperature: effective_temperature,
                 max_tokens,
+                disable_thinking,
                 option_confirmation_enabled: snapshot.option_confirmation_enabled,
             })
             .await
@@ -9737,6 +12125,11 @@ async fn stream_rig_openai_compatible(
         ctx: snapshot.clone(),
         hook_state: hook_state.clone(),
         tools: mcp_tools,
+        context_input_budget: model_capabilities
+            .context_length
+            .saturating_sub(model_capabilities.reserved_output_tokens)
+            .saturating_sub(model_capabilities.reserved_compression_tokens)
+            .max(1024),
     };
 
     let prompt_mode = if quick_panel_mcp_enabled.is_some() {
@@ -9753,7 +12146,24 @@ async fn stream_rig_openai_compatible(
         snapshot.recovering_from_max_turns,
     );
     let preamble = build_system_prompt(system_prompt, &prompt_context);
-    let max_turns = max_turns_for_intent(snapshot.orchestration_intent);
+    let system_config = { state.lock().await.system_config.clone() };
+    let max_turns = match snapshot.orchestration_intent {
+        OrchestrationIntent::Complex => system_number(
+            &system_config,
+            "agent.maxTurns.complex",
+            COMPLEX_AGENT_MAX_TURNS as f64,
+        )
+        .round()
+        .clamp(1.0, 300.0) as usize,
+        OrchestrationIntent::Simple | OrchestrationIntent::Quick => system_number(
+            &system_config,
+            "agent.maxTurns.normal",
+            DEFAULT_AGENT_MAX_TURNS as f64,
+        )
+        .round()
+        .clamp(1.0, 200.0)
+            as usize,
+    };
     let mut builder = client
         .agent(model_id.clone())
         .preamble(&preamble)
@@ -9774,13 +12184,88 @@ async fn stream_rig_openai_compatible(
         .tool_server_handle(tool_server_handle)
         .build();
 
-    let mut rig_history = history
+    let source_history = history
         .into_iter()
         .filter(|message| message.run_id.as_deref() != Some(run_id.as_str()))
-        .filter(|message| matches!(message.role.as_str(), "user" | "assistant"))
+        .filter(|message| {
+            matches!(message.role.as_str(), "user" | "assistant")
+                || is_context_compaction_message(message)
+        })
         .filter(|message| !message.content.trim().is_empty())
+        .collect::<Vec<_>>();
+    let latest_real_input_tokens =
+        latest_real_input_tokens_for_conversation(&state, &conversation_id).await;
+    let (compacted_history, compaction_summary, input_budget, estimated_input_tokens) =
+        compact_history_for_context(
+            source_history,
+            &preamble,
+            &prompt,
+            &model_capabilities,
+            latest_real_input_tokens,
+        );
+    if let Some(summary) = compaction_summary {
+        let compaction_message = {
+            let mut state = state.lock().await;
+            let db_path = state.db_path.clone();
+            let sequence = if db_path.as_os_str().is_empty() {
+                state
+                    .messages
+                    .get(&conversation_id)
+                    .map(|messages| messages.len() as i64 + 1)
+                    .unwrap_or(1)
+            } else {
+                next_message_sequence_db(&db_path, &conversation_id)?
+            };
+            let message = Message {
+                id: id("msg"),
+                conversation_id: conversation_id.clone(),
+                run_id: Some(run_id.clone()),
+                sequence,
+                role: "internal".into(),
+                content: summary,
+                status: "done".into(),
+                provider_id: provider.id.clone(),
+                model_id: model_id.clone(),
+                token_usage: None,
+                error: None,
+                turn_boundary: true,
+                tool_intro: false,
+            };
+            state
+                .messages
+                .entry(conversation_id.clone())
+                .or_default()
+                .push(message.clone());
+            if !db_path.as_os_str().is_empty() {
+                insert_message_db(&db_path, &message)?;
+            }
+            message
+        };
+        emit_run_event(
+            &app,
+            AppRunEvent {
+                event_type: "message.created".into(),
+                conversation_id: conversation_id.clone(),
+                run_id: run_id.clone(),
+                message_id: Some(compaction_message.id.clone()),
+                tool_call_id: None,
+                delta: None,
+                message: Some(compaction_message),
+                run: None,
+                tool_call: None,
+                task_list: None,
+                subagent_run: None,
+                document_activity: None,
+                approval: None,
+                option_confirmation: None,
+                trace_node: None,
+            },
+        );
+    }
+    let mut rig_history = compacted_history
+        .into_iter()
         .map(|message| {
-            if message.role == "assistant" {
+            if message.role == "assistant" || is_context_compaction_message(&message) {
                 RigMessage::assistant(message.content)
             } else {
                 RigMessage::user(message.content)
@@ -9799,8 +12284,14 @@ async fn stream_rig_openai_compatible(
             "providerLabel": &provider.label,
             "modelId": &model_id,
             "rigHistoryLen": rig_history.len(),
-            "requestedTemperature": temperature,
+            "estimatedInputTokens": estimated_input_tokens,
+            "inputBudget": input_budget,
+            "contextLength": model_capabilities.context_length,
+            "reservedOutputTokens": model_capabilities.reserved_output_tokens,
+            "reservedCompressionTokens": model_capabilities.reserved_compression_tokens,
+            "latestRealInputTokens": latest_real_input_tokens,
             "effectiveTemperature": effective_temperature,
+            "topP": model_params.top_p,
             "disableThinking": disable_thinking,
             "maxTurns": max_turns,
         }),
@@ -9810,6 +12301,14 @@ async fn stream_rig_openai_compatible(
     let mut final_message_id = message_id.clone();
     let mut next_prompt = prompt;
     let mut auto_continue_count = 0_u8;
+    let auto_continue_max_cycles = system_number(
+        &system_config,
+        "generation.autoContinueMaxCycles",
+        AUTO_CONTINUE_MAX_CYCLES as f64,
+    )
+    .round()
+    .clamp(0.0, 20.0) as u8;
+    let mut previous_auto_continue_tail: Option<String> = None;
     loop {
         let (
             model_trace_node_id,
@@ -9865,7 +12364,7 @@ async fn stream_rig_openai_compatible(
                 Some(trace_run_id(&snapshot.run_id)),
                 snapshot.conversation_id.clone(),
                 Some(snapshot.run_id.clone()),
-                Some(model_trace_message_id),
+                Some(model_trace_message_id.clone()),
                 Some(model_id.clone()),
                 "model",
                 format!("{} #{}", model_id, model_trace_sequence),
@@ -9925,6 +12424,43 @@ async fn stream_rig_openai_compatible(
                     cycle_output_tokens = usage.output_tokens;
                     cycle_response_text = response.response().to_string();
                     cycle_history = response.history().map(|items| items.to_vec());
+                    let usage_event = UsageEvent {
+                        id: id("usage"),
+                        run_id: snapshot.run_id.clone(),
+                        conversation_id: snapshot.conversation_id.clone(),
+                        message_id: Some(model_trace_message_id.clone()),
+                        provider_id: provider.id.clone(),
+                        model_id: model_id.clone(),
+                        input_tokens: Some(usage.input_tokens),
+                        output_tokens: Some(usage.output_tokens),
+                        total_tokens: Some(usage.total_tokens),
+                        reasoning_tokens: None,
+                        cache_read_tokens: None,
+                        cache_write_tokens: None,
+                        cost_usd: None,
+                        missing_usage: false,
+                        created_at: now(),
+                    };
+                    let usage_trace = usage_event_trace_json(&usage_event);
+                    record_usage_event(&app, &state, usage_event).await;
+                    finish_current_model_trace_node(
+                        &app,
+                        &state,
+                        &snapshot,
+                        &hook_state,
+                        "done",
+                        Some(json!({
+                            "streamFinished": true,
+                            "content": preview(&cycle_response_text, 100),
+                            "usage": usage_trace,
+                            "stopInfo": {
+                                "source": "rig_chat_completions",
+                                "reason": null,
+                            },
+                        })),
+                        None,
+                    )
+                    .await;
                     write_app_debug_log(
                         &app,
                         "model.final_response",
@@ -9938,6 +12474,7 @@ async fn stream_rig_openai_compatible(
                             "tokenUsage": usage.total_tokens,
                             "outputTokens": usage.output_tokens,
                             "autoContinueCount": auto_continue_count,
+                            "autoContinueMaxCycles": auto_continue_max_cycles,
                         }),
                     );
                 }
@@ -9987,20 +12524,52 @@ async fn stream_rig_openai_compatible(
                 }
             }
         }
-        if should_auto_continue_for_output_limit(cycle_output_tokens, max_tokens)
-            && auto_continue_count < 3
-        {
-            let ctx = run_context_from_snapshot(&snapshot, final_message_id.clone());
-            mark_assistant_turn_done(&app, &state, &ctx).await?;
-            mark_message_turn_boundary(&app, &state, &ctx).await?;
+        let auto_continue_margin = system_number(
+            &system_config,
+            "generation.autoContinueTokenMargin",
+            AUTO_CONTINUE_TOKEN_MARGIN as f64,
+        )
+        .round()
+        .clamp(1.0, 2048.0) as u64;
+        let auto_continue_decision = decide_auto_continue(
+            cycle_output_tokens,
+            max_tokens,
+            auto_continue_margin,
+            &cycle_response_text,
+            previous_auto_continue_tail.as_deref(),
+            auto_continue_count,
+            auto_continue_max_cycles,
+        );
+        write_app_debug_log(
+            &app,
+            "model.auto_continue.decision",
+            json!({
+                "conversationId": &snapshot.conversation_id,
+                "conversationTitle": &snapshot.conversation_title,
+                "runId": &snapshot.run_id,
+                "providerId": &provider.id,
+                "providerLabel": &provider.label,
+                "modelId": &model_id,
+                "outputTokens": cycle_output_tokens,
+                "maxTokens": max_tokens,
+                "tokenMargin": auto_continue_margin,
+                "autoContinueCount": auto_continue_count,
+                "autoContinueMaxCycles": auto_continue_max_cycles,
+                "decision": &auto_continue_decision,
+            }),
+        );
+        if auto_continue_decision.should_continue {
             {
                 let mut state = hook_state.lock().await;
-                state.current_assistant_has_text = false;
+                state.auto_continue_tail_anchor = Some(tail_chars(&cycle_response_text, 1500));
+                state.current_assistant_has_text = true;
                 state.current_turn_closed_for_tools = false;
-                state.needs_followup_message = true;
+                state.needs_followup_message = false;
             }
+            previous_auto_continue_tail = Some(normalized_tail_fingerprint(&cycle_response_text));
             auto_continue_count += 1;
-            next_prompt = "继续上一条回复，从刚才中断的位置自然接着写。不要重复已经输出过的内容，也不要解释这是续写。".into();
+            next_prompt =
+                build_auto_continue_prompt(&cycle_response_text, auto_continue_decision.reason);
             continue;
         }
         break;
@@ -10216,7 +12785,7 @@ async fn mark_stream_done(
     if should_return {
         return;
     }
-    for updated_message in updated_messages {
+    for updated_message in &updated_messages {
         emit_run_event(
             &app,
             AppRunEvent {
@@ -10226,7 +12795,7 @@ async fn mark_stream_done(
                 message_id: Some(updated_message.id.clone()),
                 tool_call_id: None,
                 delta: None,
-                message: Some(updated_message),
+                message: Some(updated_message.clone()),
                 run: None,
                 tool_call: None,
                 task_list: None,
@@ -10240,6 +12809,13 @@ async fn mark_stream_done(
     }
     if let Some(run) = updated_run {
         let run_for_trace = run.clone();
+        let usage_trace = run_usage_trace_summary(&state, &run_id, &conversation_id).await;
+        let output_preview = updated_messages
+            .iter()
+            .rev()
+            .find(|message| message.id == message_id)
+            .or_else(|| updated_messages.last())
+            .map(|message| preview(&message.content, 100));
         emit_run_event(
             &app,
             AppRunEvent {
@@ -10265,7 +12841,12 @@ async fn mark_stream_done(
             &state,
             &run_for_trace,
             None,
-            Some(json!({ "messageId": message_id, "tokenUsage": token_usage })),
+            Some(json!({
+                "messageId": message_id,
+                "tokenUsage": token_usage,
+                "content": output_preview,
+                "usage": usage_trace,
+            })),
         )
         .await;
     }
@@ -10789,6 +13370,16 @@ pub fn run() {
                 state.db_path = db_path.clone();
                 state.log_path = log_path.clone();
                 state.providers = load_providers_from_disk(&app_handle)?;
+                state.system_config = load_system_config_from_disk(&app_handle)?;
+                state.openrouter_catalog = load_openrouter_catalog_db(&db_path)?;
+                if !state.openrouter_catalog.is_empty() {
+                    let (providers, _, _) = match_providers_with_catalog(
+                        &state.providers,
+                        &state.openrouter_catalog,
+                        false,
+                    );
+                    state.providers = providers;
+                }
                 state.agents = load_agents_db(&db_path)?;
                 if mcp_servers_store_exists(&app_handle)? {
                     let stored_servers = load_mcp_servers_from_disk(&app_handle)?;
@@ -10814,6 +13405,7 @@ pub fn run() {
                 state.subagent_runs_by_conversation_id.clear();
                 state.document_activities_by_conversation_id.clear();
                 state.trace_nodes_by_conversation_id.clear();
+                state.usage_events_by_conversation_id.clear();
                 let conversation_ids = state
                     .conversations
                     .iter()
@@ -10829,6 +13421,7 @@ pub fn run() {
                     let option_confirmations =
                         list_option_confirmations_db(&db_path, &conversation_id)?;
                     let trace_nodes = list_trace_nodes_db(&db_path, &conversation_id)?;
+                    let usage_events = load_usage_events_db(&db_path, &conversation_id)?;
                     let task_list = get_task_list_db(&db_path, &conversation_id)?;
                     state.messages.insert(conversation_id.clone(), messages);
                     state.tool_calls.insert(conversation_id.clone(), tool_calls);
@@ -10841,6 +13434,9 @@ pub fn run() {
                     state
                         .trace_nodes_by_conversation_id
                         .insert(conversation_id.clone(), trace_nodes);
+                    state
+                        .usage_events_by_conversation_id
+                        .insert(conversation_id.clone(), usage_events);
                     state.option_confirmations_by_conversation_id.insert(
                         conversation_id.clone(),
                         option_confirmations
@@ -10965,8 +13561,16 @@ pub fn run() {
         })
         .invoke_handler(tauri::generate_handler![
             provider_save_config,
+            provider_match_model_configs,
             provider_list_configs,
             provider_validate_config,
+            openrouter_catalog_refresh,
+            provider_reset_model_openrouter_defaults,
+            conversation_usage_summary,
+            system_config_get,
+            system_config_meta,
+            system_config_save,
+            ai_assist_generate,
             agent_list,
             agent_save,
             agent_delete,

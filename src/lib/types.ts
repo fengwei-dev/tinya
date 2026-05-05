@@ -6,6 +6,39 @@ export type ToolCallStatus = "running" | "waitingApproval" | "done" | "error" | 
 export type SubagentRunStatus = "queued" | "running" | "done" | "error" | "cancelled";
 export type TaskItemStatus = "todo" | "doing" | "done" | "cancelled";
 export type AgentToolAccess = "none" | "readOnly" | "all";
+export type ProviderModelMode = "normal" | "thinking";
+
+export interface ProviderModelParams {
+  temperature?: number;
+  topP?: number;
+  maxTokens?: number;
+  disableThinking?: boolean;
+}
+
+export interface ModelPricing {
+  input?: number;
+  output?: number;
+  cacheRead?: number;
+  cacheWrite?: number;
+  reasoning?: number;
+}
+
+export interface ProviderModelConfig {
+  enabled: boolean;
+  defaultMode: ProviderModelMode;
+  normalEnabled: boolean;
+  thinkingEnabled: boolean;
+  contextLength?: number;
+  maxCompletionTokens?: number;
+  reservedOutputTokens: number;
+  reservedCompressionTokens: number;
+  pricing: ModelPricing;
+  pricingSource: "openrouter_default" | "manual" | string;
+  catalogMatchedModelId?: string;
+  catalogMatchStatus?: "matched" | "conflict" | "unmatched" | string;
+  normal: ProviderModelParams;
+  thinking: ProviderModelParams;
+}
 
 export interface ProviderConfig {
   id: string;
@@ -15,6 +48,7 @@ export interface ProviderConfig {
   defaultModel: string;
   modelIds: string[];
   modelStates?: Record<string, boolean>;
+  modelConfigs?: Record<string, ProviderModelConfig>;
   enabled: boolean;
   secretRef: string;
   apiKey?: string;
@@ -22,6 +56,61 @@ export interface ProviderConfig {
 
 export interface ProviderConfigPayload extends ProviderConfig {
   apiKey?: string;
+}
+
+export interface OpenRouterCatalogRefreshResult {
+  fetchedAt: string;
+  modelCount: number;
+  matchedCount: number;
+  conflictCount: number;
+  providers: ProviderConfig[];
+}
+
+export interface ConversationUsageSummary {
+  conversationId: string;
+  eventCount: number;
+  missingUsageCount: number;
+  inputTokens: number;
+  outputTokens: number;
+  totalTokens: number;
+  reasoningTokens: number;
+  cacheReadTokens: number;
+  cacheWriteTokens: number;
+  latestInputTokens?: number;
+  latestTotalTokens?: number;
+  latestCreatedAt?: string;
+}
+
+export type SystemRuntimeParamValue = number | boolean | string;
+
+export interface SystemRuntimeParamMeta {
+  key: string;
+  label: string;
+  description: string;
+  valueType: "number" | "boolean" | "string" | "enum";
+  defaultValue: SystemRuntimeParamValue;
+  min?: number;
+  max?: number;
+  options?: string[];
+  category: string;
+}
+
+export interface SystemConfig {
+  systemProviderId?: string;
+  systemModelId?: string;
+  runtimeParams: Record<string, SystemRuntimeParamValue>;
+}
+
+export interface AiAssistGeneratePayload {
+  kind: "agentDescription" | "agentPrompt" | "chatRewrite";
+  title?: string;
+  description?: string;
+  prompt?: string;
+  input?: string;
+}
+
+export interface AiAssistGenerateResult {
+  text: string;
 }
 
 export interface ModelPreset {
@@ -169,7 +258,7 @@ export interface DocumentActivity {
   source: "main" | "subagent" | string;
   subagentRunId?: string;
   subagentName?: string;
-  action: "create_collection" | "create_document" | "update_document" | "delete_document" | string;
+  action: "create_collection" | "create_document" | "update_document" | "patch_document" | "delete_document" | string;
   status: "running" | "done" | "error" | "cancelled" | string;
   collectionId?: string;
   collectionName?: string;

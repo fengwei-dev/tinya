@@ -14,6 +14,7 @@ import {
   CircleStop,
   Activity,
   ArrowLeft,
+  Gauge,
   Copy,
   MessageSquarePlus,
   Moon,
@@ -57,7 +58,7 @@ import { subscribeBufferedRunEvents } from "./lib/runEventBuffer";
 import { useAppStore } from "./lib/store";
 import type {
   AgentDefinition,
-  AgentToolAccess,
+  AiAssistGeneratePayload,
   Conversation,
   ConversationSnapshot,
   DocumentActivity,
@@ -69,7 +70,11 @@ import type {
   OptionConfirmationEvent,
   ProviderConfig,
   ProviderConfigPayload,
+  ProviderModelConfig,
+  ProviderModelParams,
   ProviderType,
+  SystemConfig,
+  SystemRuntimeParamMeta,
   SubagentRun,
   TaskList,
   TraceNode,
@@ -213,6 +218,103 @@ function AnimatedTitle({ value, className }: { value: string; className?: string
   );
 }
 
+const tokenNumberFormatter = new Intl.NumberFormat(undefined);
+
+function formatTokenCount(value: number) {
+  return tokenNumberFormatter.format(value);
+}
+
+function estimateTextTokens(content: string) {
+  const chars = Array.from(content).length;
+  const words = content.split(/\s+/).filter(Boolean).length;
+  return Math.max(1, Math.ceil(Math.max(chars / 3.6, words * 1.35)));
+}
+
+function estimateMessagesTokens(messages: Message[], conversation?: Conversation) {
+  const systemTokens = conversation?.systemPrompt ? estimateTextTokens(conversation.systemPrompt) + 6 : 0;
+  return messages.reduce((total, message) => total + estimateTextTokens(message.content) + 6, systemTokens);
+}
+
+function LlmUsageIndicator({
+  conversation,
+  messages,
+  providers,
+}: {
+  conversation?: Conversation;
+  messages: Message[];
+  providers: ProviderConfig[];
+}) {
+  const usageQuery = useQuery({
+    queryKey: ["conversation-usage", conversation?.id],
+    enabled: Boolean(conversation?.id),
+    queryFn: () => commands.getConversationUsageSummary(conversation!.id),
+    refetchInterval: 5000,
+  });
+  const usage = usageQuery.data;
+  if (!conversation) return null;
+  const provider = providers.find((item) => item.id === conversation.providerId);
+  const modelConfig = provider ? providerModelConfig(provider, conversation.modelId) : undefined;
+  const contextLength = modelConfig?.contextLength ?? 128_000;
+  const estimatedContextTokens = estimateMessagesTokens(messages, conversation);
+  const contextTokens = usage?.latestInputTokens ?? estimatedContextTokens;
+  const contextPercent = Math.min(999, Math.round((contextTokens / contextLength) * 1000) / 10);
+
+  return (
+    <Tooltip.Provider delayDuration={180}>
+      <Tooltip.Root>
+        <Tooltip.Trigger asChild>
+          <span
+            className="grid size-6 shrink-0 place-items-center rounded-full text-muted-foreground"
+            aria-label="当前 LLM usage"
+          >
+            <Gauge className="size-3.5" />
+          </span>
+        </Tooltip.Trigger>
+        <Tooltip.Portal>
+          <Tooltip.Content
+            side="bottom"
+            align="start"
+            sideOffset={8}
+            className="z-[100] w-64 rounded-lg border border-border/70 bg-panel-strong p-3 text-xs leading-5 text-foreground shadow-xl"
+          >
+            <div className="mb-2 font-semibold">LLM usage</div>
+            <div className="space-y-1 text-muted-foreground">
+              <div className="flex justify-between gap-3">
+                <span>模型</span>
+                <span className="min-w-0 truncate text-right text-foreground">{conversation.modelId}</span>
+              </div>
+              <div className="flex justify-between gap-3">
+                <span>输入 tokens</span>
+                <span className="font-medium text-foreground">{formatTokenCount(usage?.inputTokens ?? 0)}</span>
+              </div>
+              <div className="flex justify-between gap-3">
+                <span>输出 tokens</span>
+                <span className="font-medium text-foreground">{formatTokenCount(usage?.outputTokens ?? 0)}</span>
+              </div>
+              <div className="flex justify-between gap-3">
+                <span>累计 tokens</span>
+                <span className="font-medium text-foreground">{formatTokenCount(usage?.totalTokens ?? 0)}</span>
+              </div>
+              <div className="flex justify-between gap-3">
+                <span>上下文占用</span>
+                <span className="text-foreground">
+                  {contextPercent.toFixed(1)}% · {formatTokenCount(contextTokens)}/{formatTokenCount(contextLength)}
+                </span>
+              </div>
+              {(usage?.missingUsageCount ?? 0) > 0 && (
+                <div className="pt-1 text-[11px] text-muted-foreground">
+                  {usage?.missingUsageCount} 次调用未返回真实用量。
+                </div>
+              )}
+            </div>
+            <Tooltip.Arrow className="fill-panel-strong" />
+          </Tooltip.Content>
+        </Tooltip.Portal>
+      </Tooltip.Root>
+    </Tooltip.Provider>
+  );
+}
+
 export function App() {
   const theme = useAppStore((state) => state.theme);
   const conversations = useAppStore((state) => state.conversations);
@@ -257,6 +359,8 @@ export function App() {
   const appendDeltaBatch = useAppStore((state) => state.appendDeltaBatch);
   const applyRunEvent = useAppStore((state) => state.applyRunEvent);
   const [settingsOpen, setSettingsOpen] = useState(false);
+  const [systemConfigDirty, setSystemConfigDirty] = useState(false);
+  const [pendingSettingsClose, setPendingSettingsClose] = useState(false);
   const [isComposingNewChat, setIsComposingNewChat] = useState(false);
   const [renamingConversationId, setRenamingConversationId] = useState<string | undefined>();
   const [renameDraft, setRenameDraft] = useState("");
@@ -268,6 +372,8 @@ export function App() {
   const [mainView, setMainView] = useState<"chat" | "documents">("chat");
   const [documentPreview, setDocumentPreview] = useState<DocumentPreviewTarget | undefined>();
   const [documentLibraryFocus, setDocumentLibraryFocus] = useState<DocumentLibraryFocus | undefined>();
+  const [chatAiPreview, setChatAiPreview] = useState<AiPreviewState | undefined>();
+  const [chatAiLoading, setChatAiLoading] = useState(false);
   const inputRef = useRef<HTMLTextAreaElement | null>(null);
   const agentMentionContainerRef = useRef<HTMLDivElement | null>(null);
   const [taskListSidebarOpen, setTaskListSidebarOpen] = useState(
@@ -334,6 +440,15 @@ export function App() {
       onConversationUpserted: (conversation) => {
         upsertConversation(conversation);
       },
+      onConversationSnapshot: (snapshot) => {
+        upsertConversation(snapshot.conversation);
+        setMessages(snapshot.conversation.id, snapshot.messages);
+        setRuns(snapshot.conversation.id, snapshot.runs);
+        setToolCalls(snapshot.conversation.id, snapshot.toolCalls);
+        setTaskList(snapshot.conversation.id, snapshot.taskList);
+        setSubagentRuns(snapshot.conversation.id, snapshot.subagentRuns);
+        setTraceNodes(snapshot.conversation.id, snapshot.traceNodes ?? []);
+      },
       onConversationDeleted: (conversationId) => {
         removeConversation(conversationId);
       },
@@ -341,7 +456,17 @@ export function App() {
       if (cancelled) { fn(); } else { unsubscribe = fn; }
     });
     return () => { cancelled = true; unsubscribe?.(); };
-  }, [removeConversation, setActiveConversation, upsertConversation]);
+  }, [
+    removeConversation,
+    setActiveConversation,
+    setMessages,
+    setRuns,
+    setSubagentRuns,
+    setTaskList,
+    setToolCalls,
+    setTraceNodes,
+    upsertConversation,
+  ]);
 
   useEffect(() => {
     let unsubscribe: (() => void) | undefined;
@@ -377,6 +502,10 @@ export function App() {
     useShallow((state) =>
       activeConversation?.id ? (state.messageIdsByConversationId[activeConversation.id] ?? EMPTY_MESSAGE_IDS) : EMPTY_MESSAGE_IDS,
     ),
+  );
+  const activeMessages = useMemo(
+    () => activeMessageIds.map((messageId) => messagesById[messageId]).filter((message): message is Message => Boolean(message)),
+    [activeMessageIds, messagesById],
   );
   const hasLoadedActiveMessages = useAppStore((state) =>
     activeConversationId ? Object.prototype.hasOwnProperty.call(state.messageIdsByConversationId, activeConversationId) : false,
@@ -605,11 +734,38 @@ export function App() {
     () =>
       enabledProviders.flatMap((provider) =>
         (provider.modelIds?.length ? provider.modelIds : [provider.defaultModel])
-          .filter((model) => provider.modelStates?.[model] ?? true)
+          .filter((model) => providerModelConfig(provider, model).enabled)
           .map((model) => ({ label: model, value: `${provider.id}:${model}`, model, providerId: provider.id, group: provider.label })),
       ),
     [enabledProviders],
   );
+  const systemConfigQuery = useQuery({
+    queryKey: ["system-config"],
+    queryFn: () => commands.getSystemConfig(),
+  });
+  const chatAiDisabledReason =
+    draft.trim().length === 0 ? "草稿为空。" : aiAssistAvailability(systemConfigQuery.data, providers);
+  const optimizeDraft = async () => {
+    if (chatAiDisabledReason || chatAiLoading) return;
+    setChatAiLoading(true);
+    try {
+      const result = await commands.aiAssistGenerate({ kind: "chatRewrite", input: draft });
+      setChatAiPreview({
+        title: "输入优化预览",
+        text: result.text,
+        onReplace: () => {
+          setDraft(result.text);
+          setChatAiPreview(undefined);
+        },
+        onAppend: () => {
+          setDraft((value) => [value, result.text].filter(Boolean).join("\n\n"));
+          setChatAiPreview(undefined);
+        },
+      });
+    } finally {
+      setChatAiLoading(false);
+    }
+  };
   const defaultModelValue = modelOptions[0]?.value ?? "";
   const newChatModelValue = useAppStore((state) => state.draftModelByConversationId[NEW_CHAT_DRAFT_ID] ?? "");
   const activeModelValue = activeConversation
@@ -840,6 +996,9 @@ export function App() {
                 <h1 className="min-w-0 truncate text-base font-semibold">
                   <AnimatedTitle value={pageTitle} />
                 </h1>
+                {!isComposingNewChat && !isDocumentLibraryView && (
+                  <LlmUsageIndicator conversation={activeConversation} messages={activeMessages} providers={providers} />
+                )}
               </div>
             </div>
             <div className="flex items-center gap-2">
@@ -939,7 +1098,7 @@ export function App() {
                           if (event.key === "Escape") {
                             event.preventDefault();
                             setAgentMentionMenuOpen(false);
-                            setDraft((value) => value.replace(/(^|\s)@[a-zA-Z0-9_-]*$/, "$1"));
+                            setDraft((value) => value.replace(/(^|\s)@([^\s@]*)$/u, "$1"));
                             return;
                           }
                         }
@@ -956,8 +1115,7 @@ export function App() {
                       <div className="min-w-0">
                         {selectedDraftAgent && (
                           <span className="inline-flex h-8 max-w-[260px] items-center gap-1.5 rounded-full border border-accent/35 bg-accent/10 pl-3 pr-1.5 text-[11px] font-medium text-accent">
-                            <span className="truncate">@{selectedDraftAgent.slug}</span>
-                            <span className="truncate text-accent/70">{selectedDraftAgent.name}</span>
+                            <span className="truncate">@{selectedDraftAgent.name}</span>
                             <button
                               type="button"
                               className="grid size-5 shrink-0 place-items-center rounded-full text-accent/70 transition hover:bg-accent/15 hover:text-accent"
@@ -982,6 +1140,16 @@ export function App() {
                             group: option.group,
                           }))}
                         />
+                        <Button
+                          size="sm"
+                          variant="ghost"
+                          disabled={!!chatAiDisabledReason || chatAiLoading}
+                          title={chatAiDisabledReason}
+                          onClick={() => void optimizeDraft()}
+                        >
+                          <Sparkles className="size-4" />
+                          {chatAiLoading ? "优化中" : "优化"}
+                        </Button>
                         {isCurrentStreaming && currentRunId ? (
                           <Button
                             size="sm"
@@ -1003,6 +1171,7 @@ export function App() {
                   </>
                 )}
               </div>
+              <AiPreviewDialog preview={chatAiPreview} onOpenChange={(open) => !open && setChatAiPreview(undefined)} />
             </div>
           </div>
           </>
@@ -1110,7 +1279,16 @@ export function App() {
         </div>
 
       </div>
-      <SettingsDialog open={settingsOpen} onOpenChange={setSettingsOpen}>
+      <SettingsDialog
+        open={settingsOpen}
+        onOpenChange={(open) => {
+          if (!open && systemConfigDirty) {
+            setPendingSettingsClose(true);
+            return;
+          }
+          setSettingsOpen(open);
+        }}
+      >
         <Inspector
           providers={providers}
           agents={agents}
@@ -1123,8 +1301,18 @@ export function App() {
           onAgentDeleted={(agentId) => removeAgent(agentId)}
           onMcpServerSaved={(server) => upsertMcpServer(server)}
           onMcpServerDeleted={(serverId) => removeMcpServer(serverId)}
+          onSystemConfigDirtyChange={setSystemConfigDirty}
         />
       </SettingsDialog>
+      <UnsavedChangesDialog
+        open={pendingSettingsClose}
+        onCancel={() => setPendingSettingsClose(false)}
+        onDiscard={() => {
+          setPendingSettingsClose(false);
+          setSystemConfigDirty(false);
+          setSettingsOpen(false);
+        }}
+      />
       <Dialog.Root
         open={!!renamingConversation}
         onOpenChange={(open) => {
@@ -1268,6 +1456,9 @@ const MainMessageBlock = memo(function MainMessageBlock({
   const mainDocumentActivities = documentActivities.filter((activity) => !activity.subagentRunId);
 
   if (!message || !messageData) return null;
+  if (isContextCompactionMessage(message)) {
+    return <ContextCompactionNotice message={message} />;
+  }
 
   const hasCards = message.role === "assistant" && (
     calls.length > 0 ||
@@ -1357,6 +1548,39 @@ const MainMessageBlock = memo(function MainMessageBlock({
     </>
   );
 });
+
+function isContextCompactionMessage(message: Message) {
+  return message.role === "internal" && message.content.startsWith("上下文已自动压缩。");
+}
+
+function ContextCompactionNotice({ message }: { message: Message }) {
+  const [expanded, setExpanded] = useState(false);
+  return (
+    <div className={cn("flex", MESSAGE_CARD_WIDTH_CLASS)}>
+      <div className="w-full rounded-lg border border-accent/20 bg-accent/5 px-3 py-2 text-xs text-muted-foreground shadow-sm">
+        <button
+          type="button"
+          onClick={() => setExpanded((value) => !value)}
+          className="flex w-full items-center justify-between gap-3 text-left"
+        >
+          <span className="inline-flex items-center gap-2 font-medium text-foreground">
+            <Activity className="size-3.5 text-accent" />
+            模型已压缩上下文
+          </span>
+          <span className="inline-flex items-center gap-1 text-[11px] text-muted-foreground">
+            {expanded ? "收起摘要" : "查看摘要"}
+            {expanded ? <ChevronDown className="size-3.5" /> : <ChevronRight className="size-3.5" />}
+          </span>
+        </button>
+        {expanded && (
+          <div className="mt-2 max-h-72 overflow-auto rounded-md border border-border/45 bg-background/55 p-3 leading-5">
+            <div className="whitespace-pre-wrap break-words">{message.content}</div>
+          </div>
+        )}
+      </div>
+    </div>
+  );
+}
 
 function assistantMessageHasCards(
   message: Message,
@@ -1502,12 +1726,16 @@ function documentActivityActionLabel(action: string) {
       return "检索文档";
     case "read_document":
       return "读取文档";
+    case "read_document_summary":
+      return "读取摘要";
     case "create_collection":
       return "创建合集";
     case "create_document":
       return "创建文档";
     case "update_document":
       return "更新文档";
+    case "patch_document":
+      return "补丁更新";
     case "delete_document":
       return "删除文档";
     default:
@@ -1565,6 +1793,11 @@ function DocumentActivityGroup({
             {activity.collectionName && activity.documentTitle && (
               <span className="hidden max-w-[160px] truncate text-[11px] text-muted-foreground sm:inline">
                 {activity.collectionName}
+              </span>
+            )}
+            {activity.detail && (
+              <span className="hidden max-w-[220px] truncate text-[11px] text-muted-foreground lg:inline">
+                {activity.detail}
               </span>
             )}
             <span
@@ -2165,6 +2398,23 @@ function traceNodeDetailJson(node: TraceNode) {
   };
 }
 
+function truncatePreviewText(value: string, max = 100) {
+  const normalized = value.replace(/\s+/g, " ").trim();
+  return normalized.length > max ? `${normalized.slice(0, max)}...` : normalized;
+}
+
+function traceOutputPreview(value: unknown): string | undefined {
+  if (value === undefined || value === null) return undefined;
+  if (typeof value === "string") return truncatePreviewText(value);
+  if (typeof value !== "object") return truncatePreviewText(String(value));
+  const record = value as Record<string, unknown>;
+  for (const key of ["content", "text", "result", "response", "message", "preview"]) {
+    const candidate = record[key];
+    if (typeof candidate === "string" && candidate.trim()) return truncatePreviewText(candidate);
+  }
+  return truncatePreviewText(JSON.stringify(value));
+}
+
 function TraceDetailPanel({ node }: { node?: TraceNode }) {
   if (!node) {
     return (
@@ -2174,6 +2424,7 @@ function TraceDetailPanel({ node }: { node?: TraceNode }) {
     );
   }
   const detail = traceNodeDetailJson(node);
+  const outputPreview = traceOutputPreview(node.outputJson);
   const copyDetail = () => {
     void navigator.clipboard.writeText(JSON.stringify(detail, null, 2));
   };
@@ -2182,6 +2433,7 @@ function TraceDetailPanel({ node }: { node?: TraceNode }) {
       <div className="space-y-2">
         <TraceJsonSection title="Node" value={detail.node} />
         <TraceJsonSection title="Input" value={node.inputJson} />
+        {outputPreview && <TraceJsonSection title="Output Preview" value={outputPreview} />}
         <TraceJsonSection title="Output" value={node.outputJson} />
         {node.error && <TraceJsonSection title="Error" value={node.error} tone="error" />}
         <TraceJsonSection title="Metadata" value={node.metadataJson} />
@@ -2664,6 +2916,7 @@ function documentActivityMarkerLabel(action: string) {
     case "create_document":
       return "新";
     case "update_document":
+    case "patch_document":
       return "改";
     case "delete_document":
       return "删";
@@ -2680,6 +2933,7 @@ function documentActivityBadgeTone(action: string, status: string) {
     case "create_document":
       return "border-emerald-500/35 bg-emerald-500/10 text-emerald-600 dark:text-emerald-300";
     case "update_document":
+    case "patch_document":
       return "border-accent/35 bg-accent/10 text-accent";
     case "delete_document":
       return "border-destructive/35 bg-destructive/10 text-destructive";
@@ -2700,6 +2954,7 @@ function recordDocumentActivityCount(
       stats.readCount += 1;
       break;
     case "update_document":
+    case "patch_document":
       stats.updateCount += 1;
       break;
     case "delete_document":
@@ -3007,19 +3262,6 @@ function TaskListItems({ taskList, compact = false }: { taskList: TaskList; comp
   );
 }
 
-function agentToolAccessLabel(value: AgentToolAccess) {
-  switch (value) {
-    case "none":
-      return "无工具";
-    case "readOnly":
-      return "只读工具";
-    case "all":
-      return "全部工具";
-    default:
-      return value;
-  }
-}
-
 function mcpStatusLabel(status: McpServerConfig["status"]) {
   switch (status) {
     case "running":
@@ -3033,6 +3275,42 @@ function mcpStatusLabel(status: McpServerConfig["status"]) {
   }
 }
 
+function defaultProviderModelConfig(enabled = true): ProviderModelConfig {
+  return {
+    enabled,
+    defaultMode: "normal",
+    normalEnabled: true,
+    thinkingEnabled: false,
+    reservedOutputTokens: 4096,
+    reservedCompressionTokens: 2048,
+    pricing: {},
+    pricingSource: "manual",
+    normal: {},
+    thinking: { disableThinking: false },
+  };
+}
+
+function providerModelConfig(provider: ProviderConfig, modelId: string): ProviderModelConfig {
+  return provider.modelConfigs?.[modelId] ?? defaultProviderModelConfig(provider.modelStates?.[modelId] ?? true);
+}
+
+function aiAssistAvailability(systemConfig: SystemConfig | undefined, providers: ProviderConfig[]) {
+  if (!systemConfig?.systemProviderId || !systemConfig.systemModelId) return "请先在系统配置中选择系统模型。";
+  const provider = providers.find((item) => item.id === systemConfig.systemProviderId);
+  if (!provider) return "系统模型的供应商不存在。";
+  if (!provider.enabled) return "系统模型的供应商已禁用。";
+  if (!provider.apiKey) return "系统模型的供应商缺少 API 密钥。";
+  if (!providerModelConfig(provider, systemConfig.systemModelId).enabled) return "系统模型已禁用。";
+  return undefined;
+}
+
+type AiPreviewState = {
+  title: string;
+  text: string;
+  onReplace: () => void;
+  onAppend?: () => void;
+};
+
 function Inspector({
   providers,
   agents,
@@ -3043,6 +3321,7 @@ function Inspector({
   onMcpServerSaved,
   onMcpServerDeleted,
   traceNodesByConversationId,
+  onSystemConfigDirtyChange,
 }: {
   providers: ReturnType<typeof useAppStore.getState>["providers"];
   agents: ReturnType<typeof useAppStore.getState>["agents"];
@@ -3053,20 +3332,30 @@ function Inspector({
   onAgentDeleted: (agentId: string) => void;
   onMcpServerSaved: (server: McpServerConfig) => void;
   onMcpServerDeleted: (serverId: string) => void;
+  onSystemConfigDirtyChange: (dirty: boolean) => void;
 }) {
-  const [activeSection, setActiveSection] = useState<"providers" | "agents" | "mcp" | "trace" | "appearance">("providers");
+  const [activeSection, setActiveSection] = useState<"system" | "providers" | "agents" | "mcp" | "trace" | "appearance">("system");
+  const [systemDirty, setSystemDirty] = useState(false);
+  const [pendingSection, setPendingSection] = useState<typeof activeSection | undefined>();
   const [providerDraft, setProviderDraft] = useState({
     id: undefined as string | undefined,
     secretRef: undefined as string | undefined,
     enabled: true,
     modelStates: {} as Record<string, boolean>,
+    modelConfigs: {} as Record<string, ProviderModelConfig>,
     providerType: "openai" as ProviderType,
     label: "",
     baseUrl: "",
-    modelIds: "",
+    modelIds: [] as string[],
     apiKey: "",
   });
+  const [providerModelInput, setProviderModelInput] = useState("");
   const [providerDialogOpen, setProviderDialogOpen] = useState(false);
+  const [editingProviderModelId, setEditingProviderModelId] = useState<string | undefined>();
+  const [catalogRefreshStatus, setCatalogRefreshStatus] = useState<string | undefined>();
+  const [catalogRefreshing, setCatalogRefreshing] = useState(false);
+  const [aiPreview, setAiPreview] = useState<AiPreviewState | undefined>();
+  const [aiAssistLoading, setAiAssistLoading] = useState<string | undefined>();
   const [agentDialogOpen, setAgentDialogOpen] = useState(false);
   const [mcpDialogOpen, setMcpDialogOpen] = useState(false);
   const [mcpPreview, setMcpPreview] = useState<{ title: string; value: unknown } | undefined>();
@@ -3095,17 +3384,41 @@ function Inspector({
     updatedAt: "",
   });
   const sections = [
+    { id: "system" as const, label: "系统配置", icon: Settings2 },
     { id: "providers" as const, label: "供应商", icon: Cloud },
     { id: "agents" as const, label: "智能体", icon: Bot },
     { id: "mcp" as const, label: "工具", icon: Server },
     { id: "trace" as const, label: "Trace", icon: Activity },
     { id: "appearance" as const, label: "外观", icon: BrainCircuit },
   ];
-  const parsedModelIds = providerDraft.modelIds
-    .split(/[\n,]/)
-    .map((model) => model.trim())
-    .filter(Boolean);
+  const parsedModelIds = providerDraft.modelIds;
   const canSaveProvider = providerDraft.label.trim() && parsedModelIds.length > 0 && providerDraft.apiKey.trim();
+  const systemConfigQuery = useQuery({
+    queryKey: ["system-config"],
+    queryFn: () => commands.getSystemConfig(),
+  });
+  const systemConfigMetaQuery = useQuery({
+    queryKey: ["system-config-meta"],
+    queryFn: () => commands.getSystemConfigMeta(),
+  });
+  const systemConfig = systemConfigQuery.data;
+  const systemConfigMeta = systemConfigMetaQuery.data ?? [];
+  const aiDisabledReason = aiAssistAvailability(systemConfig, providers);
+  const agentTitle = agentDraft.name.trim();
+  const normalizedAgentTitle = agentTitle.toLocaleLowerCase();
+  const agentTitleDuplicate = agentTitle.length > 0 && agents.some(
+    (agent) => agent.id !== agentDraft.id && agent.name.trim().toLocaleLowerCase() === normalizedAgentTitle,
+  );
+  const agentTitleError =
+    agentTitle.length === 0 ? "请先填写标题。" : agentTitleDuplicate ? "已有同名智能体。" : undefined;
+  const agentAiDisabledReason = agentTitleError ?? aiDisabledReason;
+  const saveSystemConfig = async (payload: SystemConfig) => {
+    const saved = await commands.saveSystemConfig(payload);
+    await systemConfigQuery.refetch();
+    setSystemDirty(false);
+    onSystemConfigDirtyChange(false);
+    return saved;
+  };
   const saveProvider = async () => {
     if (!canSaveProvider) return;
     const provider: ProviderConfigPayload = {
@@ -3115,7 +3428,8 @@ function Inspector({
       baseUrl: providerDraft.baseUrl.trim() || undefined,
       defaultModel: parsedModelIds[0],
       modelIds: parsedModelIds,
-      modelStates: Object.fromEntries(parsedModelIds.map((modelId) => [modelId, providerDraft.modelStates[modelId] ?? true])),
+      modelStates: Object.fromEntries(parsedModelIds.map((modelId) => [modelId, providerDraft.modelConfigs[modelId]?.enabled ?? providerDraft.modelStates[modelId] ?? true])),
+      modelConfigs: Object.fromEntries(parsedModelIds.map((modelId) => [modelId, providerDraft.modelConfigs[modelId] ?? defaultProviderModelConfig(providerDraft.modelStates[modelId] ?? true)])),
       enabled: providerDraft.enabled,
       secretRef: providerDraft.secretRef ?? `secret://${providerDraft.label.trim().toLowerCase().replace(/\s+/g, "-")}`,
       apiKey: providerDraft.apiKey.trim() || undefined,
@@ -3127,40 +3441,54 @@ function Inspector({
       secretRef: undefined,
       enabled: true,
       modelStates: {},
+      modelConfigs: {},
       providerType: "openai",
       label: "",
       baseUrl: "",
-      modelIds: "",
+      modelIds: [],
       apiKey: "",
     });
+    setProviderModelInput("");
+    setEditingProviderModelId(undefined);
     setProviderDialogOpen(false);
   };
   const editProvider = (provider: ProviderConfig) => {
+    setEditingProviderModelId(undefined);
     setProviderDraft({
       id: provider.id,
       secretRef: provider.secretRef,
       enabled: provider.enabled,
       modelStates: provider.modelStates ?? {},
+      modelConfigs: Object.fromEntries(
+        (provider.modelIds?.length ? provider.modelIds : [provider.defaultModel]).map((modelId) => [
+          modelId,
+          providerModelConfig(provider, modelId),
+        ]),
+      ),
       providerType: provider.providerType,
       label: provider.label,
       baseUrl: provider.baseUrl ?? "",
-      modelIds: (provider.modelIds?.length ? provider.modelIds : [provider.defaultModel]).join("\n"),
+      modelIds: provider.modelIds?.length ? provider.modelIds : [provider.defaultModel],
       apiKey: provider.apiKey ?? "",
     });
+    setProviderModelInput("");
     setProviderDialogOpen(true);
   };
   const createProvider = () => {
+    setEditingProviderModelId(undefined);
     setProviderDraft({
       id: undefined,
       secretRef: undefined,
       enabled: true,
       modelStates: {},
+      modelConfigs: {},
       providerType: "openai",
       label: "",
       baseUrl: "",
-      modelIds: "",
+      modelIds: [],
       apiKey: "",
     });
+    setProviderModelInput("");
     setProviderDialogOpen(true);
   };
   const toggleProviderEnabled = async (provider: ProviderConfig) => {
@@ -3178,8 +3506,145 @@ function Inspector({
         ...(provider.modelStates ?? {}),
         [modelId]: !(provider.modelStates?.[modelId] ?? true),
       },
+      modelConfigs: {
+        ...(provider.modelConfigs ?? {}),
+        [modelId]: {
+          ...providerModelConfig(provider, modelId),
+          enabled: !providerModelConfig(provider, modelId).enabled,
+        },
+      },
     });
     onProviderSaved(saved);
+  };
+  const updateProviderDraftModelConfig = (modelId: string, updater: (config: ProviderModelConfig) => ProviderModelConfig) => {
+    setProviderDraft((draft) => ({
+      ...draft,
+      modelConfigs: {
+        ...draft.modelConfigs,
+        [modelId]: updater(draft.modelConfigs[modelId] ?? defaultProviderModelConfig(draft.modelStates[modelId] ?? true)),
+      },
+    }));
+  };
+  const normalizeProviderModelIds = (modelIds: string[]) => Array.from(new Set(modelIds.map((modelId) => modelId.trim()).filter(Boolean)));
+  const setProviderDraftModelIds = (nextModelIds: string[]) => {
+    const uniqueModelIds = normalizeProviderModelIds(nextModelIds);
+    const modelConfigs = Object.fromEntries(
+      uniqueModelIds.map((modelId) => [
+        modelId,
+        providerDraft.modelConfigs[modelId] ?? defaultProviderModelConfig(providerDraft.modelStates[modelId] ?? true),
+      ]),
+    ) as Record<string, ProviderModelConfig>;
+    setProviderDraft((draft) => {
+      const nextConfigs = Object.fromEntries(
+        uniqueModelIds.map((modelId) => [
+          modelId,
+          draft.modelConfigs[modelId] ?? defaultProviderModelConfig(draft.modelStates[modelId] ?? true),
+        ]),
+      ) as Record<string, ProviderModelConfig>;
+      return {
+        ...draft,
+        modelIds: uniqueModelIds,
+        modelConfigs: nextConfigs,
+      };
+    });
+    void matchProviderDraftModelConfigs(uniqueModelIds, modelConfigs);
+  };
+  const addProviderDraftModelId = () => {
+    const modelId = providerModelInput.trim();
+    if (!modelId || providerDraft.modelIds.includes(modelId)) {
+      setProviderModelInput("");
+      return;
+    }
+    setProviderModelInput("");
+    setProviderDraftModelIds([...providerDraft.modelIds, modelId]);
+  };
+  const removeProviderDraftModelId = (modelId: string) => {
+    if (editingProviderModelId === modelId) setEditingProviderModelId(undefined);
+    setProviderDraft((draft) => {
+      const nextModelIds = draft.modelIds.filter((item) => item !== modelId);
+      const nextConfigs = Object.fromEntries(
+        nextModelIds.map((item) => [
+          item,
+          draft.modelConfigs[item] ?? defaultProviderModelConfig(draft.modelStates[item] ?? true),
+        ]),
+      ) as Record<string, ProviderModelConfig>;
+      return {
+        ...draft,
+        modelIds: nextModelIds,
+        modelConfigs: nextConfigs,
+      };
+    });
+  };
+  const matchProviderDraftModelConfigs = async (
+    modelIds: string[],
+    modelConfigs: Record<string, ProviderModelConfig>,
+  ) => {
+    if (modelIds.length === 0) return;
+    const modelIdsKey = modelIds.join("\n");
+    try {
+      const matched = await commands.matchProviderModelConfigs({
+        id: providerDraft.id ?? "provider_draft",
+        providerType: providerDraft.providerType,
+        label: providerDraft.label.trim() || "Draft provider",
+        baseUrl: providerDraft.baseUrl.trim() || undefined,
+        defaultModel: modelIds[0],
+        modelIds,
+        modelStates: Object.fromEntries(
+          modelIds.map((modelId) => [modelId, modelConfigs[modelId]?.enabled ?? providerDraft.modelStates[modelId] ?? true]),
+        ),
+        modelConfigs,
+        enabled: providerDraft.enabled,
+        secretRef: providerDraft.secretRef ?? "secret://draft-provider",
+        apiKey: providerDraft.apiKey.trim() || undefined,
+      });
+      setProviderDraft((draft) => {
+        if (draft.modelIds.join("\n") !== modelIdsKey) return draft;
+        return {
+          ...draft,
+          modelStates: matched.modelStates ?? draft.modelStates,
+          modelConfigs: Object.fromEntries(
+            modelIds.map((modelId) => [modelId, providerModelConfig(matched, modelId)]),
+          ),
+        };
+      });
+    } catch (error) {
+      setCatalogRefreshStatus(error instanceof Error ? error.message : String(error));
+    }
+  };
+  const refreshOpenRouterCatalog = async () => {
+    if (catalogRefreshing) return;
+    setCatalogRefreshing(true);
+    setCatalogRefreshStatus(undefined);
+    try {
+      const result = await commands.refreshOpenRouterCatalog();
+      result.providers.forEach(onProviderSaved);
+      if (providerDraft.id) {
+        const refreshed = result.providers.find((provider) => provider.id === providerDraft.id);
+        if (refreshed) {
+          setProviderDraft((draft) => ({
+            ...draft,
+            enabled: refreshed.enabled,
+            modelStates: refreshed.modelStates ?? {},
+            modelConfigs: Object.fromEntries(
+              (refreshed.modelIds?.length ? refreshed.modelIds : [refreshed.defaultModel]).map((modelId) => [
+                modelId,
+                providerModelConfig(refreshed, modelId),
+              ]),
+            ),
+            providerType: refreshed.providerType,
+            label: refreshed.label,
+            baseUrl: refreshed.baseUrl ?? "",
+            modelIds: refreshed.modelIds?.length ? refreshed.modelIds : [refreshed.defaultModel],
+            apiKey: refreshed.apiKey ?? draft.apiKey,
+          }));
+        }
+      }
+      setCatalogRefreshStatus(`已更新 ${result.modelCount} 个模型库数据。`);
+    } catch (error) {
+      setCatalogRefreshStatus(error instanceof Error ? error.message : String(error));
+    } finally {
+      setCatalogRefreshing(false);
+    }
   };
   const createAgent = () => {
     setAgentDraft({
@@ -3204,6 +3669,52 @@ function Inspector({
     const saved = await commands.saveAgent(agentDraft);
     onAgentSaved(saved);
     setAgentDialogOpen(false);
+  };
+  const generateAgentAssist = async (kind: AiAssistGeneratePayload["kind"]) => {
+    if (agentAiDisabledReason || aiAssistLoading) return;
+    setAiAssistLoading(kind);
+    try {
+      const result = await commands.aiAssistGenerate({
+        kind,
+        title: agentDraft.name,
+        description: agentDraft.description,
+        prompt: agentDraft.prompt,
+      });
+      const targetHasContent =
+        kind === "agentDescription"
+          ? (agentDraft.description ?? "").trim().length > 0
+          : agentDraft.prompt.trim().length > 0;
+      if (!targetHasContent) {
+        setAgentDraft((draft) =>
+          kind === "agentDescription"
+            ? { ...draft, description: result.text }
+            : { ...draft, prompt: result.text },
+        );
+        return;
+      }
+      setAiPreview({
+        title: kind === "agentDescription" ? "描述生成预览" : "Prompt 生成预览",
+        text: result.text,
+        onReplace: () => {
+          setAgentDraft((draft) =>
+            kind === "agentDescription"
+              ? { ...draft, description: result.text }
+              : { ...draft, prompt: result.text },
+          );
+          setAiPreview(undefined);
+        },
+        onAppend: () => {
+          setAgentDraft((draft) =>
+            kind === "agentDescription"
+              ? { ...draft, description: [draft.description, result.text].filter(Boolean).join(" ") }
+              : { ...draft, prompt: [draft.prompt, result.text].filter(Boolean).join("\n\n") },
+          );
+          setAiPreview(undefined);
+        },
+      });
+    } finally {
+      setAiAssistLoading(undefined);
+    }
   };
   const toggleAgentEnabled = async (agent: AgentDefinition) => {
     const saved = await commands.saveAgent({ ...agent, enabled: !agent.enabled });
@@ -3292,7 +3803,13 @@ function Inspector({
             return (
               <button
                 key={section.id}
-                onClick={() => setActiveSection(section.id)}
+                onClick={() => {
+                  if (systemDirty && section.id !== activeSection) {
+                    setPendingSection(section.id);
+                    return;
+                  }
+                  setActiveSection(section.id);
+                }}
                 className={cn(
                   "flex w-full items-center gap-2 rounded-lg px-3 py-2 text-left text-sm transition",
                   activeSection === section.id ? "bg-panel-strong shadow-sm" : "hover:bg-muted",
@@ -3307,8 +3824,21 @@ function Inspector({
       </aside>
 
       <section className="min-h-0 overflow-y-auto p-7">
+        {activeSection === "system" && (
+          <SystemConfigPanel
+            config={systemConfig}
+            meta={systemConfigMeta}
+            providers={providers}
+            onSave={saveSystemConfig}
+            onDirtyChange={(dirty) => {
+              setSystemDirty(dirty);
+              onSystemConfigDirtyChange(dirty);
+            }}
+          />
+        )}
+
         {activeSection === "agents" && (
-          <SettingsPanel title="智能体" description="管理可通过 @标识 在输入框中本轮引用的全局提示词智能体。">
+          <SettingsPanel title="智能体" description="管理可通过 @名称 在输入框中本轮引用的全局提示词智能体。">
             <div className="flex justify-end">
               <Button size="sm" variant="primary" onClick={createAgent}>
                 <Plus className="size-4" />
@@ -3323,10 +3853,7 @@ function Inspector({
                       <div className="flex flex-wrap items-center gap-2">
                         <div className="text-sm font-medium">{agent.name}</div>
                         <span className="rounded-full bg-muted px-2 py-0.5 text-[11px] text-muted-foreground">
-                          @{agent.slug}
-                        </span>
-                        <span className="rounded-full bg-muted px-2 py-0.5 text-[11px] text-muted-foreground">
-                          {agentToolAccessLabel(agent.toolAccess)}
+                          @{agent.name}
                         </span>
                         {agent.builtIn && (
                           <span className="rounded-full bg-accent/10 px-2 py-0.5 text-[11px] text-accent">内置</span>
@@ -3371,6 +3898,10 @@ function Inspector({
               draft={agentDraft}
               onDraftChange={setAgentDraft}
               onSave={saveAgent}
+              aiDisabledReason={agentAiDisabledReason}
+              titleError={agentTitleError}
+              aiLoading={aiAssistLoading}
+              onAiGenerate={generateAgentAssist}
             />
           </SettingsPanel>
         )}
@@ -3517,11 +4048,20 @@ function Inspector({
 
         {activeSection === "providers" && (
           <SettingsPanel title="供应商配置" description="添加 OpenAI 兼容或其他供应商，配置基础 URL、模型 ID 与 API 密钥。">
-            <div className="flex justify-end">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="text-xs text-muted-foreground">
+                {catalogRefreshStatus ?? "可拉取模型库数据，用于默认上下文与输出上限。"}
+              </div>
+              <div className="flex gap-2">
+                <Button size="sm" variant="ghost" disabled={catalogRefreshing} onClick={() => void refreshOpenRouterCatalog()}>
+                  <RefreshCw className={cn("size-4", catalogRefreshing && "animate-spin")} />
+                  {catalogRefreshing ? "更新中" : "更新模型库数据"}
+                </Button>
               <Button size="sm" variant="primary" onClick={createProvider}>
                 <Plus className="size-4" />
                 添加供应商
               </Button>
+              </div>
             </div>
 
             <div className="overflow-hidden rounded-lg border bg-background/60">
@@ -3563,7 +4103,8 @@ function Inspector({
                     </div>
                     <div className="mt-3 flex flex-wrap gap-2">
                       {(provider.modelIds?.length ? provider.modelIds : [provider.defaultModel]).map((modelId) => {
-                        const enabled = provider.modelStates?.[modelId] ?? true;
+                        const config = providerModelConfig(provider, modelId);
+                        const enabled = config.enabled;
                         return (
                           <button
                             key={modelId}
@@ -3584,10 +4125,16 @@ function Inspector({
                 ))
               )}
             </div>
-            <Dialog.Root open={providerDialogOpen} onOpenChange={setProviderDialogOpen}>
+            <Dialog.Root
+              open={providerDialogOpen}
+              onOpenChange={(open) => {
+                setProviderDialogOpen(open);
+                if (!open) setEditingProviderModelId(undefined);
+              }}
+            >
               <Dialog.Portal>
                 <Dialog.Overlay className="fixed inset-0 z-[60] bg-black/35 backdrop-blur-sm data-[state=open]:animate-in data-[state=open]:fade-in-0" />
-                <Dialog.Content className="fixed left-1/2 top-1/2 z-[61] w-[min(680px,calc(100vw-48px))] -translate-x-1/2 -translate-y-1/2 rounded-xl border bg-panel-strong p-5 shadow-2xl outline-none data-[state=open]:animate-in data-[state=open]:fade-in-0 data-[state=open]:zoom-in-95">
+                <Dialog.Content className="fixed left-1/2 top-1/2 z-[61] max-h-[min(820px,calc(100vh-48px))] w-[min(760px,calc(100vw-48px))] -translate-x-1/2 -translate-y-1/2 overflow-y-auto rounded-xl border bg-panel-strong p-5 shadow-2xl outline-none data-[state=open]:animate-in data-[state=open]:fade-in-0 data-[state=open]:zoom-in-95">
                   <div className="mb-5 flex items-start justify-between gap-4">
                     <div>
                       <Dialog.Title className="text-base font-semibold">
@@ -3634,13 +4181,46 @@ function Inspector({
                     <div className="grid grid-cols-2 gap-3">
                       <label className="block text-xs font-medium text-muted-foreground">
                         <span className="mb-2 block">模型 ID 列表</span>
-                        <textarea
-                          value={providerDraft.modelIds}
-                          placeholder={"deepseek/deepseek-v4-flash\ngpt-4.1-mini"}
-                          onChange={(event) => setProviderDraft((draft) => ({ ...draft, modelIds: event.target.value }))}
-                          rows={4}
-                          className="w-full resize-none rounded-lg border bg-panel-strong px-3 py-2 text-sm text-foreground outline-none transition placeholder:text-muted-foreground focus:border-accent/40"
-                        />
+                        <div className="min-h-[104px] rounded-lg border bg-panel-strong px-2 py-2 transition focus-within:border-accent/40">
+                          <div className="flex flex-wrap gap-2">
+                            {providerDraft.modelIds.map((modelId) => (
+                              <span
+                                key={modelId}
+                                className="inline-flex max-w-full items-center gap-1.5 rounded-md border border-accent/25 bg-accent/10 px-2.5 py-1 text-xs font-medium text-accent"
+                              >
+                                <span className="max-w-[220px] truncate">{modelId}</span>
+                                <button
+                                  type="button"
+                                  className="grid size-4 shrink-0 place-items-center rounded text-accent/70 transition hover:bg-accent/15 hover:text-accent"
+                                  onMouseDown={(event) => {
+                                    event.preventDefault();
+                                    event.stopPropagation();
+                                  }}
+                                  onClick={(event) => {
+                                    event.preventDefault();
+                                    event.stopPropagation();
+                                    removeProviderDraftModelId(modelId);
+                                  }}
+                                  aria-label={`移除 ${modelId}`}
+                                >
+                                  <X className="size-3" />
+                                </button>
+                              </span>
+                            ))}
+                            <input
+                              value={providerModelInput}
+                              placeholder={providerDraft.modelIds.length === 0 ? "输入模型 ID 后按 Enter 添加" : "继续添加..."}
+                              onChange={(event) => setProviderModelInput(event.target.value)}
+                              onKeyDown={(event) => {
+                                if (event.key === "Enter") {
+                                  event.preventDefault();
+                                  addProviderDraftModelId();
+                                }
+                              }}
+                              className="h-7 min-w-[180px] flex-1 bg-transparent px-1 text-sm text-foreground outline-none placeholder:text-muted-foreground"
+                            />
+                          </div>
+                        </div>
                       </label>
                       <TextField
                         label="API 密钥"
@@ -3650,6 +4230,58 @@ function Inspector({
                         onChange={(apiKey) => setProviderDraft((draft) => ({ ...draft, apiKey }))}
                       />
                     </div>
+                    {parsedModelIds.length > 0 && (
+                      <div className="space-y-2 rounded-lg border bg-background/50 p-3">
+                        <div className="flex items-center justify-between gap-3">
+                          <div className="text-xs font-semibold text-muted-foreground">模型参数</div>
+                          <div className="text-[11px] text-muted-foreground">新增模型 ID 会按已拉取的模型库数据自动填入参数。</div>
+                        </div>
+                        {parsedModelIds.map((modelId) => {
+                          const config = providerDraft.modelConfigs[modelId] ?? defaultProviderModelConfig(providerDraft.modelStates[modelId] ?? true);
+                          const capabilitySummary = [
+                            `上下文 ${config.contextLength ? formatTokenCount(config.contextLength) : "默认"}`,
+                            `最大输出 ${config.maxCompletionTokens ? formatTokenCount(config.maxCompletionTokens) : "默认"}`,
+                            `输出预留 ${formatTokenCount(config.reservedOutputTokens ?? 4096)}`,
+                            `压缩余量 ${formatTokenCount(config.reservedCompressionTokens ?? 2048)}`,
+                            `模式 ${config.thinkingEnabled ? "普通+深度思考" : "普通"}`,
+                          ].join(" · ");
+                          return (
+                            <div key={modelId} className="flex items-center justify-between gap-3 rounded-lg border bg-panel-strong/60 px-3 py-2.5">
+                              <div className="min-w-0">
+                                <div className="flex items-center gap-2">
+                                  <span className="truncate text-sm font-medium">{modelId}</span>
+                                  <span
+                                    className={cn(
+                                      "shrink-0 rounded-full px-2 py-0.5 text-[11px]",
+                                      config.enabled ? "bg-accent/12 text-accent" : "bg-muted text-muted-foreground",
+                                    )}
+                                  >
+                                    {config.enabled ? "启用" : "禁用"}
+                                  </span>
+                                </div>
+                                <div className="mt-1 truncate text-xs text-muted-foreground">{capabilitySummary}</div>
+                              </div>
+                              <Button size="sm" variant="ghost" onClick={() => setEditingProviderModelId(modelId)}>
+                                <Pencil className="size-3.5" />
+                                编辑
+                              </Button>
+                            </div>
+                          );
+                        })}
+                      </div>
+                    )}
+                    {editingProviderModelId && (
+                      <ProviderModelConfigDialog
+                        open={Boolean(editingProviderModelId)}
+                        modelId={editingProviderModelId}
+                        config={
+                          providerDraft.modelConfigs[editingProviderModelId] ??
+                          defaultProviderModelConfig(providerDraft.modelStates[editingProviderModelId] ?? true)
+                        }
+                        onOpenChange={(open) => !open && setEditingProviderModelId(undefined)}
+                        onChange={(updater) => updateProviderDraftModelConfig(editingProviderModelId, updater)}
+                      />
+                    )}
                     <div className="flex justify-end gap-2 pt-2">
                       <Dialog.Close asChild>
                         <Button size="sm" variant="ghost">
@@ -3680,8 +4312,206 @@ function Inspector({
             traceNodesByConversationId={traceNodesByConversationId}
           />
         )}
+        <AiPreviewDialog preview={aiPreview} onOpenChange={(open) => !open && setAiPreview(undefined)} />
+        <UnsavedChangesDialog
+          open={!!pendingSection}
+          onCancel={() => setPendingSection(undefined)}
+          onDiscard={() => {
+            if (pendingSection) setActiveSection(pendingSection);
+            setPendingSection(undefined);
+            setSystemDirty(false);
+            onSystemConfigDirtyChange(false);
+          }}
+        />
       </section>
     </div>
+  );
+}
+
+function SystemConfigPanel({
+  config,
+  meta,
+  providers,
+  onSave,
+  onDirtyChange,
+}: {
+  config?: SystemConfig;
+  meta: SystemRuntimeParamMeta[];
+  providers: ProviderConfig[];
+  onSave: (config: SystemConfig) => Promise<unknown>;
+  onDirtyChange: (dirty: boolean) => void;
+}) {
+  const [draft, setDraft] = useState<SystemConfig | undefined>(config);
+  const [saveDialogOpen, setSaveDialogOpen] = useState(false);
+  const [saveError, setSaveError] = useState<string | undefined>();
+  const [saveTitle, setSaveTitle] = useState("系统配置已保存");
+  const [saveMessage, setSaveMessage] = useState("新的系统模型和运行参数已经写入本地配置。");
+  const [saving, setSaving] = useState(false);
+  useEffect(() => {
+    setDraft(config);
+  }, [config]);
+  const dirty = useMemo(() => stableConfigString(draft) !== stableConfigString(config), [config, draft]);
+  useEffect(() => {
+    onDirtyChange(dirty);
+  }, [dirty, onDirtyChange]);
+  const modelOptions = providers
+    .filter((provider) => provider.enabled)
+    .flatMap((provider) =>
+      (provider.modelIds?.length ? provider.modelIds : [provider.defaultModel])
+        .filter((modelId) => providerModelConfig(provider, modelId).enabled)
+        .map((modelId) => ({
+          label: `${provider.label} / ${modelId}`,
+          value: `${provider.id}:${modelId}`,
+        })),
+    );
+  if (!draft) {
+    return (
+      <SettingsPanel title="系统配置" description="集中管理系统模型与运行时默认值。">
+        <div className="rounded-lg border bg-background/60 px-4 py-8 text-center text-sm text-muted-foreground">加载中...</div>
+      </SettingsPanel>
+    );
+  }
+  const selectedModelValue = draft.systemProviderId && draft.systemModelId ? `${draft.systemProviderId}:${draft.systemModelId}` : "";
+  const grouped = meta.reduce<Record<string, SystemRuntimeParamMeta[]>>((acc, item) => {
+    acc[item.category] = [...(acc[item.category] ?? []), item];
+    return acc;
+  }, {});
+  const setRuntimeParam = (key: string, value: string | number | boolean) => {
+    setDraft((current) =>
+      current
+        ? {
+            ...current,
+            runtimeParams: {
+              ...current.runtimeParams,
+              [key]: value,
+            },
+          }
+        : current,
+    );
+  };
+  return (
+    <SettingsPanel title="系统配置" description="系统模型仅用于 UI 辅助生成，不影响聊天会话默认模型。">
+      <div className="space-y-5">
+        <div className="rounded-lg border bg-background/60 p-4">
+          <label className="block text-xs font-medium text-muted-foreground">
+            <span className="mb-2 block">系统模型</span>
+            <Select
+              value={selectedModelValue}
+              onValueChange={(value) => {
+                const [providerId, ...modelParts] = value.split(":");
+                setDraft((current) =>
+                  current
+                    ? {
+                        ...current,
+                        systemProviderId: providerId,
+                        systemModelId: modelParts.join(":"),
+                      }
+                    : current,
+                );
+              }}
+              options={modelOptions.length ? modelOptions : [{ label: "没有可用的已启用模型", value: "" }]}
+            />
+          </label>
+        </div>
+        {Object.entries(grouped).map(([category, items]) => (
+          <div key={category} className="rounded-lg border bg-background/60 p-4">
+            <div className="mb-3 text-sm font-semibold">{category}</div>
+            <div className="grid gap-3 md:grid-cols-2">
+              {items.map((item) => {
+                const value = draft.runtimeParams[item.key] ?? item.defaultValue;
+                return (
+                  <label key={item.key} className="block text-xs font-medium text-muted-foreground">
+                    <span className="mb-1.5 block">{item.label}</span>
+                    {item.valueType === "boolean" ? (
+                      <input
+                        type="checkbox"
+                        checked={Boolean(value)}
+                        onChange={(event) => setRuntimeParam(item.key, event.target.checked)}
+                        className="accent-[hsl(var(--accent))]"
+                      />
+                    ) : item.valueType === "enum" ? (
+                      <Select
+                        value={String(value)}
+                        onValueChange={(next) => setRuntimeParam(item.key, next)}
+                        options={(item.options ?? []).map((option) => ({ label: option, value: option }))}
+                      />
+                    ) : (
+                      <input
+                        type={item.valueType === "number" ? "number" : "text"}
+                        min={item.min}
+                        max={item.max}
+                        value={String(value)}
+                        onChange={(event) =>
+                          setRuntimeParam(
+                            item.key,
+                            item.valueType === "number" ? Number(event.target.value) : event.target.value,
+                          )
+                        }
+                        className="h-9 w-full rounded-lg border bg-panel-strong px-3 text-sm text-foreground outline-none transition focus:border-accent/40"
+                      />
+                    )}
+                    <span className="mt-1 block text-[11px] font-normal leading-5 text-muted-foreground/80">{item.description}</span>
+                  </label>
+                );
+              })}
+            </div>
+          </div>
+        ))}
+        <div className="flex justify-end">
+          <Button
+            size="sm"
+            variant="primary"
+            disabled={saving}
+            onClick={async () => {
+              if (!dirty) {
+                setSaveError(undefined);
+                setSaveTitle("没有未保存修改");
+                setSaveMessage("当前没有未保存的系统配置修改。");
+                setSaveDialogOpen(true);
+                return;
+              }
+              setSaving(true);
+              setSaveError(undefined);
+              try {
+                const saved = await onSave(draft);
+                if (saved && typeof saved === "object") {
+                  setDraft(saved as SystemConfig);
+                }
+                setSaveTitle("系统配置已保存");
+                setSaveMessage("新的系统模型和运行参数已经写入本地配置。");
+                setSaveDialogOpen(true);
+              } catch (error) {
+                setSaveError(error instanceof Error ? error.message : String(error));
+                setSaveTitle("保存失败");
+                setSaveDialogOpen(true);
+              } finally {
+                setSaving(false);
+              }
+            }}
+          >
+            {saving ? "保存中..." : "保存系统配置"}
+          </Button>
+        </div>
+        <Dialog.Root open={saveDialogOpen} onOpenChange={setSaveDialogOpen}>
+          <Dialog.Portal>
+            <Dialog.Overlay className="fixed inset-0 z-[70] bg-black/35 backdrop-blur-sm" />
+            <Dialog.Content className="fixed left-1/2 top-1/2 z-[71] w-[min(460px,calc(100vw-48px))] -translate-x-1/2 -translate-y-1/2 rounded-xl border bg-panel-strong p-5 shadow-2xl outline-none">
+              <Dialog.Title className="text-base font-semibold">
+                {saveTitle}
+              </Dialog.Title>
+              <Dialog.Description className="mt-2 text-sm leading-6 text-muted-foreground">
+                {saveError ?? saveMessage}
+              </Dialog.Description>
+              <div className="mt-4 flex justify-end">
+                <Button size="sm" variant="primary" onClick={() => setSaveDialogOpen(false)}>
+                  知道了
+                </Button>
+              </div>
+            </Dialog.Content>
+          </Dialog.Portal>
+        </Dialog.Root>
+      </div>
+    </SettingsPanel>
   );
 }
 
@@ -4114,20 +4944,264 @@ function CapabilityList({
   );
 }
 
+function ProviderModelConfigDialog({
+  open,
+  modelId,
+  config,
+  onOpenChange,
+  onChange,
+}: {
+  open: boolean;
+  modelId: string;
+  config: ProviderModelConfig;
+  onOpenChange: (open: boolean) => void;
+  onChange: (updater: (config: ProviderModelConfig) => ProviderModelConfig) => void;
+}) {
+  const setNumber = (
+    key: "contextLength" | "maxCompletionTokens" | "reservedOutputTokens" | "reservedCompressionTokens",
+    raw: string,
+  ) => {
+    onChange((current) => ({
+      ...current,
+      [key]: raw.trim()
+        ? Number(raw)
+        : key === "reservedOutputTokens"
+          ? 4096
+          : key === "reservedCompressionTokens"
+            ? 2048
+            : undefined,
+    }));
+  };
+  return (
+    <Dialog.Root open={open} onOpenChange={onOpenChange}>
+      <Dialog.Portal>
+        <Dialog.Overlay className="fixed inset-0 z-[70] bg-black/35 backdrop-blur-sm data-[state=open]:animate-in data-[state=open]:fade-in-0" />
+        <Dialog.Content className="fixed left-1/2 top-1/2 z-[71] max-h-[min(760px,calc(100vh-48px))] w-[min(720px,calc(100vw-48px))] -translate-x-1/2 -translate-y-1/2 overflow-y-auto rounded-xl border bg-panel-strong p-5 shadow-2xl outline-none data-[state=open]:animate-in data-[state=open]:fade-in-0 data-[state=open]:zoom-in-95">
+          <div className="mb-5 flex items-start justify-between gap-4">
+            <div className="min-w-0">
+              <Dialog.Title className="truncate text-base font-semibold">{modelId}</Dialog.Title>
+              <Dialog.Description className="mt-1 text-xs text-muted-foreground">
+                编辑该模型的上下文、输出预算与运行参数。
+              </Dialog.Description>
+            </div>
+            <Dialog.Close asChild>
+              <Button className="size-8 rounded-xl" size="icon" variant="ghost">
+                <X className="size-4" />
+              </Button>
+            </Dialog.Close>
+          </div>
+          <div className="space-y-4">
+            <div className="flex flex-wrap items-center gap-4 rounded-lg border bg-background/35 p-3 text-sm">
+              <label className="flex items-center gap-2">
+                <input
+                  type="checkbox"
+                  checked={config.enabled}
+                  onChange={(event) => onChange((current) => ({ ...current, enabled: event.target.checked }))}
+                  className="accent-[hsl(var(--accent))]"
+                />
+                启用
+              </label>
+              <label className="flex items-center gap-2">
+                <input
+                  type="checkbox"
+                  checked={config.normalEnabled ?? true}
+                  onChange={(event) =>
+                    onChange((current) => ({
+                      ...current,
+                      normalEnabled: event.target.checked,
+                      defaultMode: event.target.checked ? "normal" : current.thinkingEnabled ? "thinking" : "normal",
+                    }))
+                  }
+                  className="accent-[hsl(var(--accent))]"
+                />
+                普通模式
+              </label>
+              <label className="flex items-center gap-2">
+                <input
+                  type="checkbox"
+                  checked={config.thinkingEnabled ?? false}
+                  onChange={(event) =>
+                    onChange((current) => ({
+                      ...current,
+                      thinkingEnabled: event.target.checked,
+                      defaultMode: event.target.checked && !current.normalEnabled ? "thinking" : "normal",
+                    }))
+                  }
+                  className="accent-[hsl(var(--accent))]"
+                />
+                深度思考
+              </label>
+            </div>
+
+            <div className="rounded-lg border bg-background/35 p-3">
+              <div className="grid gap-2 md:grid-cols-2">
+                <TextField
+                  label="上下文窗口"
+                  type="number"
+                  value={config.contextLength?.toString() ?? ""}
+                  placeholder="默认"
+                  onChange={(value) => setNumber("contextLength", value)}
+                />
+                <TextField
+                  label="最大输出"
+                  type="number"
+                  value={config.maxCompletionTokens?.toString() ?? ""}
+                  placeholder="默认"
+                  onChange={(value) => setNumber("maxCompletionTokens", value)}
+                />
+                <TextField
+                  label="预留输出预算"
+                  type="number"
+                  value={(config.reservedOutputTokens ?? 4096).toString()}
+                  onChange={(value) => setNumber("reservedOutputTokens", value)}
+                />
+                <TextField
+                  label="压缩安全余量"
+                  type="number"
+                  value={(config.reservedCompressionTokens ?? 2048).toString()}
+                  onChange={(value) => setNumber("reservedCompressionTokens", value)}
+                />
+              </div>
+            </div>
+
+            <div className="grid gap-3 md:grid-cols-2">
+              <ModelParamsEditor
+                title="普通"
+                params={config.normal}
+                onChange={(normal) => onChange((current) => ({ ...current, normal }))}
+              />
+              <ModelParamsEditor
+                title="深度思考"
+                params={config.thinking}
+                onChange={(thinking) => onChange((current) => ({ ...current, thinking }))}
+              />
+            </div>
+            <div className="flex justify-end">
+              <Dialog.Close asChild>
+                <Button size="sm" variant="primary">
+                  完成
+                </Button>
+              </Dialog.Close>
+            </div>
+          </div>
+        </Dialog.Content>
+      </Dialog.Portal>
+    </Dialog.Root>
+  );
+}
+
+function ModelParamsEditor({
+  title,
+  params,
+  onChange,
+}: {
+  title: string;
+  params: ProviderModelParams;
+  onChange: (params: ProviderModelParams) => void;
+}) {
+  const setNumber = (key: keyof ProviderModelParams, raw: string) => {
+    onChange({ ...params, [key]: raw.trim() === "" ? undefined : Number(raw) });
+  };
+  return (
+    <div className="rounded-lg border bg-background/45 p-3">
+      <div className="mb-3 text-xs font-semibold text-muted-foreground">{title}</div>
+      <div className="grid gap-2">
+        <TextField
+          label="temperature"
+          type="number"
+          value={params.temperature?.toString() ?? ""}
+          placeholder="默认"
+          onChange={(value) => setNumber("temperature", value)}
+        />
+        <TextField
+          label="topP"
+          type="number"
+          value={params.topP?.toString() ?? ""}
+          placeholder="默认"
+          onChange={(value) => setNumber("topP", value)}
+        />
+        <TextField
+          label="maxTokens"
+          type="number"
+          value={params.maxTokens?.toString() ?? ""}
+          placeholder="默认"
+          onChange={(value) => setNumber("maxTokens", value)}
+        />
+        <label className="flex items-center gap-2 text-xs text-muted-foreground">
+          <input
+            type="checkbox"
+            checked={params.disableThinking ?? false}
+            onChange={(event) => onChange({ ...params, disableThinking: event.target.checked })}
+            className="accent-[hsl(var(--accent))]"
+          />
+          禁用 thinking 参数
+        </label>
+      </div>
+    </div>
+  );
+}
+
+function AssistFieldHeader({
+  label,
+  disabledReason,
+  loading,
+  onClick,
+}: {
+  label: string;
+  disabledReason?: string;
+  loading?: boolean;
+  onClick: () => void;
+}) {
+  const button = (
+    <Button size="sm" variant="ghost" disabled={!!disabledReason || loading} onClick={onClick}>
+      <Sparkles className="size-3.5" />
+      {loading ? "生成中" : "AI"}
+    </Button>
+  );
+  return (
+    <div className="flex items-center justify-between gap-2">
+      <span className="text-xs font-medium text-muted-foreground">{label}</span>
+      {disabledReason ? (
+        <Tooltip.Provider delayDuration={180}>
+          <Tooltip.Root>
+            <Tooltip.Trigger asChild>{button}</Tooltip.Trigger>
+            <Tooltip.Portal>
+              <Tooltip.Content className="z-[90] rounded-lg border bg-panel-strong px-3 py-2 text-xs shadow-xl" side="top">
+                {disabledReason}
+                <Tooltip.Arrow className="fill-panel-strong" />
+              </Tooltip.Content>
+            </Tooltip.Portal>
+          </Tooltip.Root>
+        </Tooltip.Provider>
+      ) : (
+        button
+      )}
+    </div>
+  );
+}
+
 function AgentDialog({
   open,
   onOpenChange,
   draft,
   onDraftChange,
   onSave,
+  aiDisabledReason,
+  titleError,
+  aiLoading,
+  onAiGenerate,
 }: {
   open: boolean;
   onOpenChange: (open: boolean) => void;
   draft: AgentDefinition;
   onDraftChange: React.Dispatch<React.SetStateAction<AgentDefinition>>;
   onSave: () => void;
+  aiDisabledReason?: string;
+  titleError?: string;
+  aiLoading?: string;
+  onAiGenerate: (kind: AiAssistGeneratePayload["kind"]) => void;
 }) {
-  const canSave = draft.name.trim() && draft.slug.trim() && draft.prompt.trim();
+  const canSave = draft.name.trim().length > 0 && draft.prompt.trim().length > 0 && !titleError;
   return (
     <Dialog.Root open={open} onOpenChange={onOpenChange}>
       <Dialog.Portal>
@@ -4137,7 +5211,7 @@ function AgentDialog({
             <div>
               <Dialog.Title className="text-base font-semibold">{draft.builtIn ? "编辑内置智能体" : "编辑智能体"}</Dialog.Title>
               <Dialog.Description className="mt-1 text-xs text-muted-foreground">
-                输入框中使用 @{draft.slug || "标识"} 可让该智能体在本轮生效。
+                输入框中使用 @{draft.name || "名称"} 可让该智能体在本轮生效。
               </Dialog.Description>
             </div>
             <Dialog.Close asChild>
@@ -4147,45 +5221,41 @@ function AgentDialog({
             </Dialog.Close>
           </div>
           <div className="grid gap-3">
-            <div className="grid grid-cols-2 gap-3">
-              <TextField
-                label="名称"
-                value={draft.name}
-                placeholder="研究员"
-                onChange={(name) => onDraftChange((item) => ({ ...item, name }))}
-              />
-              <TextField
-                label="标识"
-                value={draft.slug}
-                placeholder="researcher"
-                onChange={(slug) => onDraftChange((item) => ({ ...item, slug }))}
-              />
-            </div>
             <TextField
+              label="标题"
+              value={draft.name}
+              placeholder="研究员"
+              onChange={(name) => onDraftChange((item) => ({ ...item, name }))}
+            />
+            {titleError && (
+              <div className="rounded-lg border border-destructive/25 bg-destructive/10 px-3 py-2 text-xs text-destructive">
+                {titleError}
+              </div>
+            )}
+            <AssistFieldHeader
               label="描述"
+              disabledReason={aiDisabledReason}
+              loading={aiLoading === "agentDescription"}
+              onClick={() => onAiGenerate("agentDescription")}
+            />
+            <input
               value={draft.description ?? ""}
               placeholder="这个智能体适合处理什么任务"
-              onChange={(description) => onDraftChange((item) => ({ ...item, description }))}
+              onChange={(event) => onDraftChange((item) => ({ ...item, description: event.target.value }))}
+              className="h-9 w-full rounded-lg border bg-panel-strong px-3 text-sm text-foreground outline-none transition placeholder:text-muted-foreground focus:border-accent/40"
             />
-            <label className="block text-xs font-medium text-muted-foreground">
-              <span className="mb-2 block">工具权限</span>
-              <Select
-                value={draft.toolAccess}
-                onValueChange={(toolAccess) =>
-                  onDraftChange((item) => ({ ...item, toolAccess: toolAccess as AgentToolAccess }))
-                }
-                options={[
-                  { label: "无工具", value: "none" },
-                  { label: "只读工具", value: "readOnly" },
-                  { label: "全部工具", value: "all" },
-                ]}
-              />
-            </label>
-            <TextareaField
-              label="提示词"
+            <AssistFieldHeader
+              label="Prompt"
+              disabledReason={aiDisabledReason}
+              loading={aiLoading === "agentPrompt"}
+              onClick={() => onAiGenerate("agentPrompt")}
+            />
+            <textarea
               value={draft.prompt}
               placeholder="定义智能体的角色、边界和输出风格"
-              onChange={(prompt) => onDraftChange((item) => ({ ...item, prompt }))}
+              onChange={(event) => onDraftChange((item) => ({ ...item, prompt: event.target.value }))}
+              rows={12}
+              className="min-h-[260px] w-full resize-y rounded-lg border bg-panel-strong px-3 py-2 text-sm text-foreground outline-none transition placeholder:text-muted-foreground focus:border-accent/40"
             />
             <label className="flex items-center gap-2 text-sm">
               <input
@@ -4358,6 +5428,84 @@ function PreviewDialog({
           <pre className="mt-4 max-h-[520px] overflow-auto rounded-lg bg-muted/50 p-3 text-xs">
             {JSON.stringify(preview?.value, null, 2)}
           </pre>
+        </Dialog.Content>
+      </Dialog.Portal>
+    </Dialog.Root>
+  );
+}
+
+function AiPreviewDialog({
+  preview,
+  onOpenChange,
+}: {
+  preview?: AiPreviewState;
+  onOpenChange: (open: boolean) => void;
+}) {
+  return (
+    <Dialog.Root open={!!preview} onOpenChange={onOpenChange}>
+      <Dialog.Portal>
+        <Dialog.Overlay className="fixed inset-0 z-[70] bg-black/35 backdrop-blur-sm" />
+        <Dialog.Content className="fixed left-1/2 top-1/2 z-[71] w-[min(760px,calc(100vw-48px))] -translate-x-1/2 -translate-y-1/2 rounded-xl border bg-panel-strong p-5 shadow-2xl outline-none">
+          <Dialog.Title className="text-base font-semibold">{preview?.title}</Dialog.Title>
+          <div className="mt-4 max-h-[460px] overflow-auto whitespace-pre-wrap rounded-lg border bg-background/55 p-3 text-sm leading-6">
+            {preview?.text}
+          </div>
+          <div className="mt-4 flex justify-end gap-2">
+            <Button size="sm" variant="ghost" onClick={() => onOpenChange(false)}>
+              取消
+            </Button>
+            {preview?.onAppend && (
+              <Button size="sm" variant="ghost" onClick={preview.onAppend}>
+                追加
+              </Button>
+            )}
+            <Button size="sm" variant="primary" onClick={preview?.onReplace}>
+              替换
+            </Button>
+          </div>
+        </Dialog.Content>
+      </Dialog.Portal>
+    </Dialog.Root>
+  );
+}
+
+function stableConfigString(value: unknown): string {
+  if (value === undefined) return "";
+  if (value === null || typeof value !== "object") return JSON.stringify(value);
+  if (Array.isArray(value)) return `[${value.map(stableConfigString).join(",")}]`;
+  const record = value as Record<string, unknown>;
+  return `{${Object.keys(record)
+    .sort()
+    .map((key) => `${JSON.stringify(key)}:${stableConfigString(record[key])}`)
+    .join(",")}}`;
+}
+
+function UnsavedChangesDialog({
+  open,
+  onCancel,
+  onDiscard,
+}: {
+  open: boolean;
+  onCancel: () => void;
+  onDiscard: () => void;
+}) {
+  return (
+    <Dialog.Root open={open} onOpenChange={(nextOpen) => !nextOpen && onCancel()}>
+      <Dialog.Portal>
+        <Dialog.Overlay className="fixed inset-0 z-[80] bg-black/35 backdrop-blur-sm" />
+        <Dialog.Content className="fixed left-1/2 top-1/2 z-[81] w-[min(480px,calc(100vw-48px))] -translate-x-1/2 -translate-y-1/2 rounded-xl border bg-panel-strong p-5 shadow-2xl outline-none">
+          <Dialog.Title className="text-base font-semibold">有未保存的系统配置</Dialog.Title>
+          <Dialog.Description className="mt-2 text-sm leading-6 text-muted-foreground">
+            当前系统配置的修改还没有保存。离开后这些修改会被丢弃。
+          </Dialog.Description>
+          <div className="mt-4 flex justify-end gap-2">
+            <Button size="sm" variant="ghost" onClick={onCancel}>
+              继续编辑
+            </Button>
+            <Button size="sm" variant="primary" onClick={onDiscard}>
+              丢弃修改
+            </Button>
+          </div>
         </Dialog.Content>
       </Dialog.Portal>
     </Dialog.Root>
