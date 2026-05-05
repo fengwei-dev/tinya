@@ -158,6 +158,7 @@ export interface LibraryDocument {
   sourcePath?: string;
   createdAt: string;
   updatedAt: string;
+  deletedAt?: string;
 }
 
 export interface DocumentActivity {
@@ -165,16 +166,39 @@ export interface DocumentActivity {
   runId?: string;
   conversationId?: string;
   messageId?: string;
+  source: "main" | "subagent" | string;
+  subagentRunId?: string;
+  subagentName?: string;
   action: "create_collection" | "create_document" | "update_document" | "delete_document" | string;
   status: "running" | "done" | "error" | "cancelled" | string;
   collectionId?: string;
   collectionName?: string;
   documentId?: string;
   documentTitle?: string;
+  documentCreatedAt?: string;
   detail?: string;
   error?: string;
   createdAt: string;
   updatedAt: string;
+}
+
+export interface TraceNode {
+  id: string;
+  traceId: string;
+  parentId?: string;
+  conversationId: string;
+  runId?: string;
+  messageId?: string;
+  relatedId?: string;
+  nodeType: "run" | "model" | "tool" | "subagent" | "document" | "confirmation" | string;
+  label: string;
+  status: "running" | "waitingApproval" | "done" | "error" | "cancelled" | string;
+  inputJson?: unknown;
+  outputJson?: unknown;
+  error?: string;
+  metadataJson?: unknown;
+  startedAt: string;
+  finishedAt?: string;
 }
 
 export interface McpServerConfig {
@@ -296,7 +320,9 @@ export interface AppRunEvent {
     | "approval.requested"
     | "approval.resolved"
     | "option_confirmation.requested"
-    | "option_confirmation.resolved";
+    | "option_confirmation.resolved"
+    | "document_activity.upserted"
+    | "trace_node.upserted";
   conversationId: string;
   runId: string;
   messageId?: string;
@@ -310,6 +336,7 @@ export interface AppRunEvent {
   documentActivity?: DocumentActivity;
   approval?: McpToolApprovalEvent;
   optionConfirmation?: OptionConfirmationEvent;
+  traceNode?: TraceNode;
 }
 
 export interface ConversationSnapshot {
@@ -319,4 +346,17 @@ export interface ConversationSnapshot {
   toolCalls: ToolCall[];
   taskList?: TaskList;
   subagentRuns: SubagentRun[];
+  traceNodes?: TraceNode[];
+}
+
+export interface TraceSearchRun {
+  conversation: Conversation;
+  nodes: TraceNode[];
+}
+
+export interface TraceSearchResult {
+  items: TraceSearchRun[];
+  total: number;
+  limit: number;
+  offset: number;
 }

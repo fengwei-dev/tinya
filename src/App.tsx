@@ -4,12 +4,17 @@ import * as Tooltip from "@radix-ui/react-tooltip";
 import { XMarkdown } from "@ant-design/x-markdown";
 import { emit } from "@tauri-apps/api/event";
 import { getCurrentWindow } from "@tauri-apps/api/window";
+import { Tree, type NodeRendererProps } from "react-arborist";
 import {
   Bot,
   BrainCircuit,
   ChevronDown,
+  ChevronRight,
   CheckCircle2,
   CircleStop,
+  Activity,
+  ArrowLeft,
+  Copy,
   MessageSquarePlus,
   Moon,
   Plus,
@@ -23,13 +28,13 @@ import {
   Sun,
   Trash2,
   Cloud,
-  Folder,
+  ExternalLink,
   FileText,
   ListTodo,
   Wrench,
   X,
 } from "lucide-react";
-import { useMutation, useQuery } from "@tanstack/react-query";
+import { useMutation, useQueries, useQuery } from "@tanstack/react-query";
 import { StickToBottom } from "use-stick-to-bottom";
 import { useShallow } from "zustand/react/shallow";
 import { Button } from "./components/Button";
@@ -67,11 +72,77 @@ import type {
   ProviderType,
   SubagentRun,
   TaskList,
+  TraceNode,
   ToolCall,
 } from "./lib/types";
 
 function formatTime(value: string) {
   return new Intl.DateTimeFormat(undefined, { hour: "2-digit", minute: "2-digit" }).format(new Date(value));
+}
+
+function formatDateTime(value: string) {
+  return new Intl.DateTimeFormat(undefined, {
+    month: "2-digit",
+    day: "2-digit",
+    hour: "2-digit",
+    minute: "2-digit",
+    second: "2-digit",
+  }).format(new Date(value));
+}
+
+function compactId(value?: string, head = 8, tail = 5) {
+  if (!value) return "";
+  if (value.length <= head + tail + 3) return value;
+  return `${value.slice(0, head)}...${value.slice(-tail)}`;
+}
+
+function TooltipText({
+  value,
+  children,
+  className,
+}: {
+  value?: string | null;
+  children: React.ReactNode;
+  className?: string;
+}) {
+  if (!value) return <span className={className}>{children}</span>;
+  return (
+    <Tooltip.Provider delayDuration={180}>
+      <Tooltip.Root>
+        <Tooltip.Trigger asChild>
+          <span className={className}>{children}</span>
+        </Tooltip.Trigger>
+        <Tooltip.Portal>
+          <Tooltip.Content
+            side="top"
+            sideOffset={6}
+            className="z-[100] max-w-[420px] rounded-md border border-border/70 bg-panel-strong px-2 py-1 text-xs leading-5 text-foreground shadow-xl"
+          >
+            <span className="break-all">{value}</span>
+            <Tooltip.Arrow className="fill-panel-strong" />
+          </Tooltip.Content>
+        </Tooltip.Portal>
+      </Tooltip.Root>
+    </Tooltip.Provider>
+  );
+}
+
+function CompactIdText({
+  value,
+  head = 8,
+  tail = 5,
+  className,
+}: {
+  value?: string | null;
+  head?: number;
+  tail?: number;
+  className?: string;
+}) {
+  return (
+    <TooltipText value={value} className={cn("block min-w-0 truncate", className)}>
+      {compactId(value ?? undefined, head, tail)}
+    </TooltipText>
+  );
 }
 
 function parseCommandArgs(value: string) {
@@ -96,8 +167,20 @@ const EMPTY_TOOL_CALLS: ToolCall[] = [];
 const EMPTY_SUBAGENT_RUNS: SubagentRun[] = [];
 const EMPTY_DOCUMENT_ACTIVITIES: DocumentActivity[] = [];
 const EMPTY_OPTION_CONFIRMATIONS: OptionConfirmationEvent[] = [];
+const EMPTY_TRACE_NODES: TraceNode[] = [];
 const MESSAGE_CARD_WIDTH_CLASS = "w-full max-w-[min(86%,42rem)]";
 const NEW_CHAT_DRAFT_ID = "__new_chat__";
+type DocumentPreviewTarget = {
+  documentId?: string;
+  title: string;
+  collectionName?: string;
+  deleted?: boolean;
+};
+type DocumentLibraryFocus = {
+  collectionId?: string;
+  documentId?: string;
+  focusKey: number;
+};
 const BUILTIN_TOOL_ITEMS = [
   {
     key: "update_task_list",
@@ -142,6 +225,9 @@ export function App() {
   const pendingCancellationByRunId = useAppStore((state) => state.pendingCancellationByRunId);
   const approvalsByConversationId = useAppStore((state) => state.approvalsByConversationId);
   const optionConfirmationsByConversationId = useAppStore((state) => state.optionConfirmationsByConversationId);
+  const messagesById = useAppStore((state) => state.messagesById);
+  const messageIdsByConversationId = useAppStore((state) => state.messageIdsByConversationId);
+  const traceNodesByConversationId = useAppStore((state) => state.traceNodesByConversationId);
   const setTheme = useAppStore((state) => state.setTheme);
   const hydrate = useAppStore((state) => state.hydrate);
   const setActiveConversation = useAppStore((state) => state.setActiveConversation);
@@ -155,6 +241,7 @@ export function App() {
   const setToolCalls = useAppStore((state) => state.setToolCalls);
   const setSubagentRuns = useAppStore((state) => state.setSubagentRuns);
   const setDocumentActivities = useAppStore((state) => state.setDocumentActivities);
+  const setTraceNodes = useAppStore((state) => state.setTraceNodes);
   const setOptionConfirmations = useAppStore((state) => state.setOptionConfirmations);
   const setTaskList = useAppStore((state) => state.setTaskList);
   const upsertConversation = useAppStore((state) => state.upsertConversation);
@@ -179,6 +266,8 @@ export function App() {
   const [forceScrollKey, setForceScrollKey] = useState(0);
   const [rightPanelView, setRightPanelView] = useState<"tasks" | "subagents" | "documents">("tasks");
   const [mainView, setMainView] = useState<"chat" | "documents">("chat");
+  const [documentPreview, setDocumentPreview] = useState<DocumentPreviewTarget | undefined>();
+  const [documentLibraryFocus, setDocumentLibraryFocus] = useState<DocumentLibraryFocus | undefined>();
   const inputRef = useRef<HTMLTextAreaElement | null>(null);
   const agentMentionContainerRef = useRef<HTMLDivElement | null>(null);
   const [taskListSidebarOpen, setTaskListSidebarOpen] = useState(
@@ -341,12 +430,14 @@ export function App() {
     void commands.listOptionConfirmations(activeConversationId).then((items) =>
       setOptionConfirmations(activeConversationId, items),
     );
+    void commands.listTraceNodes(activeConversationId).then((items) => setTraceNodes(activeConversationId, items));
     void commands.getTaskList(activeConversationId).then((taskList) => setTaskList(activeConversationId, taskList ?? undefined));
   }, [
     activeConversationId,
     hasLoadedActiveMessages,
     setMessages,
     setOptionConfirmations,
+    setTraceNodes,
     setDocumentActivities,
     setRuns,
     setSubagentRuns,
@@ -389,6 +480,12 @@ export function App() {
     setDraft((value) => removeActiveAgentMention(value, selectedDraftAgent));
     setActiveDraftAgentId(undefined);
   };
+  const openDocumentLibrary = (focus?: Omit<DocumentLibraryFocus, "focusKey">) => {
+    setMainView("documents");
+    setIsComposingNewChat(false);
+    setDocumentPreview(undefined);
+    setDocumentLibraryFocus({ ...focus, focusKey: Date.now() });
+  };
   const applyConversationSnapshot = (snapshot: ConversationSnapshot, activate = false) => {
     upsertConversation(snapshot.conversation);
     setMessages(snapshot.conversation.id, snapshot.messages);
@@ -396,16 +493,18 @@ export function App() {
     setToolCalls(snapshot.conversation.id, snapshot.toolCalls);
     setTaskList(snapshot.conversation.id, snapshot.taskList);
     setSubagentRuns(snapshot.conversation.id, snapshot.subagentRuns);
+    setTraceNodes(snapshot.conversation.id, snapshot.traceNodes ?? []);
     void commands.listDocumentActivities(snapshot.conversation.id).then((items) =>
       setDocumentActivities(snapshot.conversation.id, items),
     );
+    void commands.listTraceNodes(snapshot.conversation.id).then((items) => setTraceNodes(snapshot.conversation.id, items));
     if (activate) {
       setActiveConversation(snapshot.conversation.id);
       setIsComposingNewChat(false);
     }
   };
   const refreshConversationSnapshot = async (conversationId: string) => {
-    const [messages, runs, toolCalls, taskList, subagentRuns, documentActivities, optionConfirmations] = await Promise.all([
+    const [messages, runs, toolCalls, taskList, subagentRuns, documentActivities, optionConfirmations, traceNodes] = await Promise.all([
       commands.listMessages(conversationId),
       commands.listRuns(conversationId),
       commands.listToolCalls(conversationId),
@@ -413,6 +512,7 @@ export function App() {
       commands.listSubagentRuns(conversationId),
       commands.listDocumentActivities(conversationId),
       commands.listOptionConfirmations(conversationId),
+      commands.listTraceNodes(conversationId),
     ]);
     setMessages(conversationId, messages);
     setRuns(conversationId, runs);
@@ -421,6 +521,7 @@ export function App() {
     setSubagentRuns(conversationId, subagentRuns);
     setDocumentActivities(conversationId, documentActivities);
     setOptionConfirmations(conversationId, optionConfirmations);
+    setTraceNodes(conversationId, traceNodes);
   };
   const handleRetryMessage = async (message: Message) => {
     const result = await commands.retryMessage(message.conversationId, message.id);
@@ -683,8 +784,7 @@ export function App() {
                     : "hover:bg-muted",
                 )}
                 onClick={() => {
-                  setMainView("documents");
-                  setIsComposingNewChat(false);
+                  openDocumentLibrary();
                 }}
               >
                 <div className="flex items-center justify-between gap-3">
@@ -762,29 +862,34 @@ export function App() {
 
           {isDocumentLibraryView ? (
             <div className="min-h-0 flex-1 overflow-y-auto p-4">
-              <DocumentLibrarySettings embedded />
+              <DocumentLibrarySettings embedded focus={documentLibraryFocus} />
             </div>
           ) : (
           <>
-            <ChatViewport
-              conversationId={activeConversation?.id}
-              itemIds={activeMessageIds}
-              empty={<EmptyState onStart={(value) => setDraft(value)} />}
-              forceScrollKey={forceScrollKey}
-              renderItem={(messageId) => (
-                <MainMessageBlock
-                  key={messageId}
-                  messageId={messageId}
-                  messageIds={activeMessageIds}
-                  taskListAnchorId={activeTaskListAnchorId}
-                  optionConfirmations={activeOptionConfirmations}
-                  actionsDisabled={isCurrentStreaming}
-                  onRetry={handleRetryMessage}
-                  onRollback={handleRollbackMessage}
-                  onBranch={handleBranchMessage}
-                />
-              )}
-            />
+            <div className="relative min-h-0 flex-1">
+              <ChatViewport
+                className="h-full"
+                conversationId={activeConversation?.id}
+                itemIds={activeMessageIds}
+                empty={<EmptyState onStart={(value) => setDraft(value)} />}
+                forceScrollKey={forceScrollKey}
+                renderItem={(messageId) => (
+                  <MainMessageBlock
+                    key={messageId}
+                    messageId={messageId}
+                    messageIds={activeMessageIds}
+                    taskListAnchorId={activeTaskListAnchorId}
+                    optionConfirmations={activeOptionConfirmations}
+                    actionsDisabled={isCurrentStreaming}
+                    onRetry={handleRetryMessage}
+                    onRollback={handleRollbackMessage}
+                    onBranch={handleBranchMessage}
+                    onOpenDocumentPreview={setDocumentPreview}
+                  />
+                )}
+              />
+              <DocumentPreviewDialog preview={documentPreview} onOpenChange={(open) => !open && setDocumentPreview(undefined)} />
+            </div>
 
             <div className="shrink-0 border-t bg-transparent p-4">
             <div className="min-w-0 w-full">
@@ -929,7 +1034,11 @@ export function App() {
                 ) : rightPanelView === "subagents" ? (
                   <SubagentPanel runs={activeSubagentRuns} />
                 ) : (
-                  <DocumentActivityPanel activities={activeDocumentActivities} />
+                  <ActiveDocumentPanel
+                    activities={activeDocumentActivities}
+                    onOpenDocumentPreview={setDocumentPreview}
+                    onOpenDocumentLibrary={openDocumentLibrary}
+                  />
                 )}
               </div>
             </div>
@@ -1006,6 +1115,7 @@ export function App() {
           providers={providers}
           agents={agents}
           servers={mcpServers}
+          traceNodesByConversationId={traceNodesByConversationId}
           onProviderSaved={(provider) => {
             upsertProvider(provider);
           }}
@@ -1094,6 +1204,7 @@ const MainMessageBlock = memo(function MainMessageBlock({
   onRetry,
   onRollback,
   onBranch,
+  onOpenDocumentPreview,
 }: {
   messageId: string;
   messageIds: string[];
@@ -1103,6 +1214,7 @@ const MainMessageBlock = memo(function MainMessageBlock({
   onRetry: (message: Message) => void | Promise<void>;
   onRollback: (message: Message) => void | Promise<void>;
   onBranch: (message: Message) => void | Promise<void>;
+  onOpenDocumentPreview: (target: DocumentPreviewTarget) => void;
 }) {
   const messageData = useAppStore(
     useShallow((state) => {
@@ -1118,6 +1230,7 @@ const MainMessageBlock = memo(function MainMessageBlock({
         taskList: withTaskItems(state.taskListByConversationId[message.conversationId]),
         optionResults: state.optionConfirmationResultsByMessageId[message.id] ?? EMPTY_OPTION_CONFIRMATIONS,
         subagentOptionResultsByRunId: state.optionConfirmationResultsByMessageId,
+        traceNodes: state.traceNodesByConversationId[message.conversationId] ?? EMPTY_TRACE_NODES,
       };
     }),
   );
@@ -1152,13 +1265,14 @@ const MainMessageBlock = memo(function MainMessageBlock({
         : EMPTY_DOCUMENT_ACTIVITIES,
     ),
   );
+  const mainDocumentActivities = documentActivities.filter((activity) => !activity.subagentRunId);
 
   if (!message || !messageData) return null;
 
   const hasCards = message.role === "assistant" && (
     calls.length > 0 ||
     subagents.length > 0 ||
-    documentActivities.length > 0 ||
+    mainDocumentActivities.length > 0 ||
     Boolean(taskList)
   );
   const isAssistantTurnBoundary =
@@ -1196,6 +1310,12 @@ const MainMessageBlock = memo(function MainMessageBlock({
     run?.status,
   );
   const waitingForUser = Boolean(message.runId && optionConfirmations.some((item) => item.runId === message.runId));
+  const copyMessageTrace = async () => {
+    const traceNodes = message.runId
+      ? messageData.traceNodes.filter((node) => node.runId === message.runId)
+      : messageData.traceNodes.filter((node) => node.messageId === message.id);
+    await navigator.clipboard.writeText(JSON.stringify(traceNodes, null, 2));
+  };
 
   return (
     <>
@@ -1204,16 +1324,21 @@ const MainMessageBlock = memo(function MainMessageBlock({
         <MessageActions
           message={message}
           content={mergedContent}
-          actions={["copy", "retry", "rollback", "branch"]}
+          actions={["copy", "trace", "retry", "rollback", "branch"]}
           disabled={actionsDisabled}
           onRetry={onRetry}
           onRollback={onRollback}
           onBranch={onBranch}
+          onTrace={copyMessageTrace}
         />
       )}
       {message.role === "assistant" && calls.length > 0 && <ToolCallGroup calls={calls} className={MESSAGE_CARD_WIDTH_CLASS} />}
-      {message.role === "assistant" && documentActivities.length > 0 && (
-        <DocumentActivityGroup activities={documentActivities} className={MESSAGE_CARD_WIDTH_CLASS} />
+      {message.role === "assistant" && mainDocumentActivities.length > 0 && (
+        <DocumentActivityGroup
+          activities={mainDocumentActivities}
+          className={MESSAGE_CARD_WIDTH_CLASS}
+          onOpenDocumentPreview={onOpenDocumentPreview}
+        />
       )}
       {message.role === "assistant" && mainOptionResults.length > 0 && (
         <OptionConfirmationResultGroup results={mainOptionResults} className={MESSAGE_CARD_WIDTH_CLASS} />
@@ -1222,6 +1347,8 @@ const MainMessageBlock = memo(function MainMessageBlock({
         <SubagentRunGroup
           runs={subagents}
           optionResultsByMessageId={messageData.subagentOptionResultsByRunId}
+          documentActivities={documentActivities}
+          onOpenDocumentPreview={onOpenDocumentPreview}
           className={MESSAGE_CARD_WIDTH_CLASS}
         />
       )}
@@ -1334,9 +1461,11 @@ function ThinkingIndicator({ waitingForUser }: { waitingForUser: boolean }) {
 function OptionConfirmationResultGroup({
   results,
   className,
+  compact = false,
 }: {
   results: OptionConfirmationEvent[];
   className?: string;
+  compact?: boolean;
 }) {
   return (
     <div className={cn("space-y-1.5", className)}>
@@ -1345,7 +1474,10 @@ function OptionConfirmationResultGroup({
         return (
           <div
             key={result.confirmationId}
-            className="flex items-center gap-2 rounded-lg border border-accent/15 bg-accent/[0.06] px-3 py-2 text-xs text-muted-foreground"
+            className={cn(
+              "flex items-center gap-2 rounded-lg border border-accent/15 bg-accent/[0.06] text-xs text-muted-foreground",
+              compact ? "px-2.5 py-1.5" : "px-3 py-2",
+            )}
           >
             <CheckCircle2 className="size-3.5 shrink-0 text-accent/80" />
             <span className="shrink-0 text-muted-foreground/80">确认结果</span>
@@ -1383,36 +1515,71 @@ function documentActivityActionLabel(action: string) {
   }
 }
 
-function DocumentActivityGroup({ activities, className }: { activities: DocumentActivity[]; className?: string }) {
+function documentActivityPreviewTarget(activity: DocumentActivity): DocumentPreviewTarget | undefined {
+  if (!activity.documentId && activity.action !== "delete_document") return undefined;
+  return {
+    documentId: activity.documentId,
+    title: activity.documentTitle || activity.collectionName || "文档",
+    collectionName: activity.collectionName,
+    deleted: activity.action === "delete_document",
+  };
+}
+
+function DocumentActivityGroup({
+  activities,
+  className,
+  onOpenDocumentPreview,
+  compact = false,
+}: {
+  activities: DocumentActivity[];
+  className?: string;
+  onOpenDocumentPreview: (target: DocumentPreviewTarget) => void;
+  compact?: boolean;
+}) {
   return (
     <div className={cn("space-y-1.5 animate-rise-in", className)}>
-      {activities.map((activity) => (
-        <div
-          key={activity.id}
-          className="flex items-center gap-2 rounded-lg border border-accent/15 bg-accent/[0.05] px-3 py-2 text-xs"
-        >
-          <FileText className="size-3.5 shrink-0 text-accent" />
-          <span className="shrink-0 text-muted-foreground">{documentActivityActionLabel(activity.action)}</span>
-          <span className="min-w-0 flex-1 truncate font-medium">
-            {activity.documentTitle || activity.collectionName || "文档库"}
-          </span>
-          {activity.collectionName && activity.documentTitle && (
-            <span className="hidden max-w-[160px] truncate text-[11px] text-muted-foreground sm:inline">
-              {activity.collectionName}
-            </span>
-          )}
-          <span
+      {activities.map((activity) => {
+        const target = documentActivityPreviewTarget(activity);
+        const title = activity.documentTitle || activity.collectionName || "文档库";
+        return (
+          <div
+            key={activity.id}
             className={cn(
-              "shrink-0 rounded-full border px-2 py-0.5 text-[10px]",
-              activity.status === "error"
-                ? "border-destructive/30 bg-destructive/10 text-destructive"
-                : "border-emerald-500/30 bg-emerald-500/10 text-emerald-600 dark:text-emerald-300",
+              "flex items-center gap-2 rounded-lg border border-accent/15 bg-accent/[0.05] text-xs",
+              compact ? "px-2.5 py-1.5" : "px-3 py-2",
             )}
           >
-            {activity.status === "error" ? "失败" : "完成"}
-          </span>
-        </div>
-      ))}
+            <FileText className="size-3.5 shrink-0 text-accent" />
+            <span className="shrink-0 text-muted-foreground">{documentActivityActionLabel(activity.action)}</span>
+            {target ? (
+              <button
+                type="button"
+                className="min-w-0 flex-1 truncate text-left font-medium text-foreground underline-offset-2 transition hover:text-accent hover:underline"
+                onClick={() => onOpenDocumentPreview(target)}
+              >
+                {title}
+              </button>
+            ) : (
+              <span className="min-w-0 flex-1 truncate font-medium">{title}</span>
+            )}
+            {activity.collectionName && activity.documentTitle && (
+              <span className="hidden max-w-[160px] truncate text-[11px] text-muted-foreground sm:inline">
+                {activity.collectionName}
+              </span>
+            )}
+            <span
+              className={cn(
+                "shrink-0 rounded-full border px-2 py-0.5 text-[10px]",
+                activity.status === "error"
+                  ? "border-destructive/30 bg-destructive/10 text-destructive"
+                  : "border-emerald-500/30 bg-emerald-500/10 text-emerald-600 dark:text-emerald-300",
+              )}
+            >
+              {activity.status === "error" ? "失败" : "完成"}
+            </span>
+          </div>
+        );
+      })}
     </div>
   );
 }
@@ -1518,23 +1685,29 @@ function inferSubagentType(run: SubagentRun) {
 function SubagentRunGroup({
   runs,
   optionResultsByMessageId,
+  documentActivities,
+  onOpenDocumentPreview,
   className,
 }: {
   runs: SubagentRun[];
   optionResultsByMessageId: Record<string, OptionConfirmationEvent[]>;
+  documentActivities: DocumentActivity[];
+  onOpenDocumentPreview: (target: DocumentPreviewTarget) => void;
   className?: string;
 }) {
   return (
     <div className={cn("space-y-2 animate-rise-in", className)}>
       {runs.map((run) => (
-        <SubagentRunCard
-          key={run.id}
-          run={run}
-          allRuns={runs}
-          optionResults={(optionResultsByMessageId[run.messageId] ?? EMPTY_OPTION_CONFIRMATIONS).filter(
-            (result) => result.subagentRunId === run.id,
-          )}
-        />
+        <div key={run.id}>
+          <SubagentRunCard run={run} allRuns={runs} />
+          <SubagentRunAttachments
+            optionResults={(optionResultsByMessageId[run.messageId] ?? EMPTY_OPTION_CONFIRMATIONS).filter(
+              (result) => result.subagentRunId === run.id,
+            )}
+            documentActivities={documentActivities.filter((activity) => activity.subagentRunId === run.id)}
+            onOpenDocumentPreview={onOpenDocumentPreview}
+          />
+        </div>
       ))}
     </div>
   );
@@ -1543,11 +1716,9 @@ function SubagentRunGroup({
 function SubagentRunCard({
   run,
   allRuns = EMPTY_SUBAGENT_RUNS,
-  optionResults = EMPTY_OPTION_CONFIRMATIONS,
 }: {
   run: SubagentRun;
   allRuns?: SubagentRun[];
-  optionResults?: OptionConfirmationEvent[];
 }) {
   const [expanded, setExpanded] = useState<Record<string, boolean>>({});
   const isOpen = expanded[run.id] ?? false;
@@ -1573,12 +1744,34 @@ function SubagentRunCard({
       </button>
       {isOpen && (
         <div className="border-t border-border/30 px-3 py-2">
-          {optionResults.length > 0 && (
-            <OptionConfirmationResultGroup results={optionResults} className="mb-2 max-w-none" />
-          )}
           <SubagentDetailScroll run={run} detail={detail} />
         </div>
       )}
+    </div>
+  );
+}
+
+function SubagentRunAttachments({
+  optionResults,
+  documentActivities,
+  onOpenDocumentPreview,
+}: {
+  optionResults: OptionConfirmationEvent[];
+  documentActivities: DocumentActivity[];
+  onOpenDocumentPreview: (target: DocumentPreviewTarget) => void;
+}) {
+  if (optionResults.length === 0 && documentActivities.length === 0) return null;
+  return (
+    <div className="ml-5 mt-1.5 space-y-1.5 border-l border-border/50 pl-3">
+      {documentActivities.length > 0 && (
+        <DocumentActivityGroup
+          activities={documentActivities}
+          className="max-w-none"
+          onOpenDocumentPreview={onOpenDocumentPreview}
+          compact
+        />
+      )}
+      {optionResults.length > 0 && <OptionConfirmationResultGroup results={optionResults} className="max-w-none" compact />}
     </div>
   );
 }
@@ -1616,9 +1809,28 @@ function SubagentDependencyLabel({ run, allRuns }: { run: SubagentRun; allRuns: 
 }
 
 function SubagentDetailScroll({ run, detail }: { run: SubagentRun; detail: string }) {
+  const preventScrollChaining = (event: React.WheelEvent<HTMLDivElement>) => {
+    const target = event.currentTarget;
+    const canScroll = target.scrollHeight > target.clientHeight;
+    if (!canScroll) return;
+    const atTop = target.scrollTop <= 0;
+    const atBottom = target.scrollTop + target.clientHeight >= target.scrollHeight - 1;
+    if ((event.deltaY < 0 && atTop) || (event.deltaY > 0 && atBottom)) {
+      event.preventDefault();
+      event.stopPropagation();
+    }
+  };
   return (
-    <StickToBottom className="relative h-36 overflow-hidden rounded-lg border border-border/35 bg-background/25" initial="instant" resize="smooth">
-      <StickToBottom.Content scrollClassName="h-full" className="space-y-2 px-3 py-2 text-xs leading-5 text-muted-foreground">
+    <StickToBottom
+      className="relative h-36 overflow-hidden rounded-lg border border-border/35 bg-background/25 overscroll-contain"
+      initial="instant"
+      resize="smooth"
+    >
+      <StickToBottom.Content
+        scrollClassName="h-full overscroll-contain"
+        className="space-y-2 px-3 py-2 text-xs leading-5 text-muted-foreground"
+        onWheel={preventScrollChaining}
+      >
         <div>
           <div className="mb-0.5 text-[10px] font-semibold uppercase text-muted-foreground/70">任务</div>
           <div className="whitespace-pre-wrap text-foreground/80">{run.task}</div>
@@ -1758,103 +1970,1014 @@ function SubagentPanel({ runs }: { runs: SubagentRun[] }) {
   );
 }
 
-function DocumentActivityPanel({ activities }: { activities: DocumentActivity[] }) {
-  const resultActivities = useMemo(
-    () =>
-      [...activities]
-        .filter((activity) => activity.documentId || activity.collectionId)
-        .sort((left, right) => Date.parse(right.createdAt) - Date.parse(left.createdAt)),
-    [activities],
-  );
-  const [selectedActivityId, setSelectedActivityId] = useState<string | undefined>();
-  const selectedActivity =
-    resultActivities.find((activity) => activity.id === selectedActivityId) ?? resultActivities[0];
-  const selectedDocumentId =
-    selectedActivity?.action !== "delete_document" ? selectedActivity?.documentId : undefined;
-  const documentQuery = useQuery({
-    queryKey: ["document-result", selectedDocumentId],
-    enabled: Boolean(selectedDocumentId),
-    queryFn: () => commands.getDocument(selectedDocumentId!),
-  });
+type TraceTreeNode = TraceNode & { children: TraceTreeNode[] };
 
-  if (resultActivities.length === 0) {
+function traceStatusTone(status: string) {
+  if (status === "error") return "border-destructive/30 bg-destructive/10 text-destructive";
+  if (status === "running" || status === "waitingApproval") return "border-accent/35 bg-accent/10 text-accent";
+  if (status === "cancelled") return "border-border/60 bg-muted/35 text-muted-foreground";
+  return "border-emerald-500/30 bg-emerald-500/10 text-emerald-600 dark:text-emerald-300";
+}
+
+function traceDuration(node: TraceNode) {
+  const end = node.finishedAt ? Date.parse(node.finishedAt) : Date.now();
+  const start = Date.parse(node.startedAt);
+  if (!Number.isFinite(start) || !Number.isFinite(end)) return "";
+  const ms = Math.max(0, end - start);
+  return ms < 1000 ? `${ms}ms` : `${(ms / 1000).toFixed(1)}s`;
+}
+
+function traceStatusDotTone(status: string) {
+  if (status === "error") return "bg-destructive";
+  if (status === "running" || status === "waitingApproval") return "bg-accent";
+  if (status === "cancelled") return "bg-muted-foreground/45";
+  return "bg-emerald-500";
+}
+
+function buildTraceTree(nodes: TraceNode[]) {
+  const byId = new Map<string, TraceTreeNode>();
+  for (const node of nodes) byId.set(node.id, { ...node, children: [] });
+  const roots: TraceTreeNode[] = [];
+  for (const node of byId.values()) {
+    const parent = node.parentId ? byId.get(node.parentId) : undefined;
+    if (parent) parent.children.push(node);
+    else roots.push(node);
+  }
+  const sortTree = (items: TraceTreeNode[]) => {
+    items.sort((left, right) => Date.parse(left.startedAt) - Date.parse(right.startedAt));
+    items.forEach((item) => sortTree(item.children));
+  };
+  sortTree(roots);
+  return roots;
+}
+
+function tracePackage(nodes: TraceNode[], node?: TraceNode) {
+  if (!node) return nodes;
+  const byId = new Map(nodes.map((item) => [item.id, item]));
+  const selected = new Set<string>();
+  let cursor: TraceNode | undefined = node;
+  while (cursor) {
+    selected.add(cursor.id);
+    cursor = cursor.parentId ? byId.get(cursor.parentId) : undefined;
+  }
+  const collectChildren = (id: string) => {
+    for (const child of nodes.filter((item) => item.parentId === id)) {
+      if (selected.has(child.id)) continue;
+      selected.add(child.id);
+      collectChildren(child.id);
+    }
+  };
+  collectChildren(node.id);
+  return nodes.filter((item) => selected.has(item.id));
+}
+
+type AppTreeNode = {
+  id: string;
+  label: string;
+  meta?: string;
+  status?: string;
+  selectable?: boolean;
+  action?: React.ReactNode;
+  onSelect?: () => void;
+  children?: AppTreeNode[];
+};
+
+function AppTreeNodeRenderer({ node, style }: NodeRendererProps<AppTreeNode>) {
+  const data = node.data;
+  const status = data.status ?? "done";
+  return (
+    <div style={style} className="px-1">
+      <div className="py-px">
+        <div
+          className={cn(
+            "grid min-h-[34px] grid-cols-[18px_8px_minmax(0,1fr)_auto] items-center gap-2 rounded-md border border-transparent px-1.5 py-1 transition hover:bg-muted/35",
+            node.isSelected && data.selectable !== false && "border-accent/35 bg-accent/[0.08]",
+            status === "error" && "bg-destructive/[0.035] text-destructive",
+          )}
+        >
+          {node.isLeaf ? (
+            <span className="size-[18px] shrink-0" />
+          ) : (
+            <button
+              type="button"
+              className="flex size-[18px] shrink-0 items-center justify-center rounded text-muted-foreground transition hover:bg-muted/50 hover:text-foreground"
+              onClick={(event) => {
+                event.stopPropagation();
+                node.toggle();
+              }}
+              aria-label={node.isOpen ? "折叠节点" : "展开节点"}
+            >
+              {node.isOpen ? <ChevronDown className="size-3.5" /> : <ChevronRight className="size-3.5" />}
+            </button>
+          )}
+          <span className={cn("size-1.5 rounded-full", traceStatusDotTone(status))} />
+          <button
+            type="button"
+            className="min-w-0 text-left"
+            onClick={() => {
+              if (data.selectable === false) {
+                if (!node.isLeaf) node.toggle();
+                return;
+              }
+              node.select();
+              data.onSelect?.();
+            }}
+          >
+            <span className="block truncate text-[12px] font-medium leading-4 text-foreground">{data.label}</span>
+            {data.meta && <span className="block truncate text-[10px] leading-3 text-muted-foreground/90">{data.meta}</span>}
+          </button>
+          {data.action}
+        </div>
+      </div>
+    </div>
+  );
+}
+
+function AppFileTree({
+  data,
+  height,
+  selection,
+  className,
+}: {
+  data: AppTreeNode[];
+  height: number | string;
+  selection?: string;
+  className?: string;
+}) {
+  const containerRef = useRef<HTMLDivElement | null>(null);
+  const [measuredHeight, setMeasuredHeight] = useState(typeof height === "number" ? height : 360);
+  useEffect(() => {
+    if (typeof height === "number") {
+      setMeasuredHeight(height);
+      return;
+    }
+    const element = containerRef.current;
+    if (!element) return;
+    const update = () => setMeasuredHeight(Math.max(120, Math.floor(element.getBoundingClientRect().height)));
+    update();
+    const observer = new ResizeObserver(update);
+    observer.observe(element);
+    return () => observer.disconnect();
+  }, [height]);
+  return (
+    <div ref={containerRef} className={cn("h-full min-h-0 w-full", className)}>
+      <Tree<AppTreeNode>
+        data={data}
+        width="100%"
+        height={measuredHeight}
+        rowHeight={36}
+        indent={18}
+        overscanCount={8}
+        openByDefault
+        selection={selection}
+        disableDrag
+        disableEdit
+      >
+        {AppTreeNodeRenderer}
+      </Tree>
+    </div>
+  );
+}
+
+function traceNodeDetailJson(node: TraceNode) {
+  return {
+    node: {
+      id: node.id,
+      traceId: node.traceId,
+      parentId: node.parentId,
+      conversationId: node.conversationId,
+      runId: node.runId,
+      messageId: node.messageId,
+      relatedId: node.relatedId,
+      nodeType: node.nodeType,
+      label: node.label,
+      status: node.status,
+      startedAt: node.startedAt,
+      finishedAt: node.finishedAt,
+      duration: traceDuration(node),
+    },
+    payload: {
+      input: node.inputJson ?? null,
+      output: node.outputJson ?? null,
+      error: node.error ?? null,
+      metadata: node.metadataJson ?? null,
+    },
+  };
+}
+
+function TraceDetailPanel({ node }: { node?: TraceNode }) {
+  if (!node) {
     return (
-      <div className="rounded-xl border border-dashed border-border/60 bg-muted/20 px-4 py-4 text-sm text-muted-foreground">
-        当前会话还没有可查看的文档结果。
+      <div className="rounded-lg border border-dashed border-border/45 bg-muted/10 px-3 py-3 text-xs text-muted-foreground">
+        选择上方节点查看 trace JSON。
       </div>
     );
   }
-  const selectedDocument = documentQuery.data;
+  const detail = traceNodeDetailJson(node);
+  const copyDetail = () => {
+    void navigator.clipboard.writeText(JSON.stringify(detail, null, 2));
+  };
+  return (
+    <div className="space-y-2">
+      <div className="space-y-2">
+        <TraceJsonSection title="Node" value={detail.node} />
+        <TraceJsonSection title="Input" value={node.inputJson} />
+        <TraceJsonSection title="Output" value={node.outputJson} />
+        {node.error && <TraceJsonSection title="Error" value={node.error} tone="error" />}
+        <TraceJsonSection title="Metadata" value={node.metadataJson} />
+      </div>
+      <button type="button" className="sr-only" onClick={copyDetail} aria-label="复制节点详情" />
+    </div>
+  );
+}
+
+function TraceJsonSection({ title, value, tone }: { title: string; value: unknown; tone?: "error" }) {
+  if (value === undefined || value === null) return null;
+  return (
+    <div className={cn("overflow-hidden border-b border-border/20 pb-1.5", tone === "error" && "border-destructive/25")}>
+      <div className={cn("px-1 pb-1 text-[10px] font-medium uppercase text-muted-foreground/80", tone === "error" && "text-destructive")}>
+        {title}
+      </div>
+      <pre className={cn("max-h-48 overflow-auto rounded-md bg-muted/15 px-2 py-1.5 text-[10px] leading-4 text-muted-foreground", tone === "error" && "text-destructive")}>
+        {typeof value === "string" ? value : JSON.stringify(value, null, 2)}
+      </pre>
+    </div>
+  );
+}
+
+function traceNodeToTreeItem(node: TraceTreeNode, allNodes: TraceNode[], onSelect: (node: TraceNode) => void): AppTreeNode {
+  const copyNode = () => {
+    void navigator.clipboard.writeText(JSON.stringify(tracePackage(allNodes, node), null, 2));
+  };
+  return {
+    id: node.id,
+    label: node.label,
+    meta: `${node.nodeType}${node.relatedId ? ` · ${node.relatedId}` : ""}`,
+    status: node.status,
+    onSelect: () => onSelect(node),
+    action: (
+        <div className="flex items-center gap-1">
+          <span className="w-9 text-right text-[10px] text-muted-foreground">{traceDuration(node)}</span>
+          <button
+            type="button"
+            className="flex size-5 items-center justify-center rounded text-muted-foreground/70 transition hover:bg-muted/50 hover:text-foreground"
+            onClick={(event) => {
+              event.stopPropagation();
+              copyNode();
+            }}
+            title="复制 trace"
+            aria-label="复制 trace"
+          >
+            <Copy className="size-3.5" />
+          </button>
+        </div>
+    ),
+    children: node.children.map((child) => traceNodeToTreeItem(child, allNodes, onSelect)),
+  };
+}
+
+function traceRunInputPreview(run: TraceBrowserRun) {
+  const root = run.nodes.find((node) => node.nodeType === "run") ?? run.nodes[0];
+  const input = root?.inputJson;
+  if (!input || typeof input !== "object" || Array.isArray(input)) return "";
+  const prompt = (input as { prompt?: unknown }).prompt;
+  return typeof prompt === "string" ? prompt : "";
+}
+
+function TracePanel({ nodes, activeRunId }: { nodes: TraceNode[]; activeRunId?: string }) {
+  const [selectedNodeId, setSelectedNodeId] = useState<string | undefined>();
+  const runGroups = useMemo(() => {
+    const groups = new Map<string, TraceNode[]>();
+    for (const node of nodes) {
+      const runId = node.runId ?? node.traceId;
+      groups.set(runId, [...(groups.get(runId) ?? []), node]);
+    }
+    return [...groups.entries()]
+      .map(([runId, items]) => {
+        const sorted = [...items].sort((left, right) => Date.parse(left.startedAt) - Date.parse(right.startedAt));
+        const root = sorted.find((node) => node.nodeType === "run");
+        const status = root?.status ?? sorted[sorted.length - 1]?.status ?? "done";
+        const startedAt = sorted[0]?.startedAt ?? "";
+        const lastFinished = [...sorted].reverse().find((node) => node.finishedAt);
+        const finishedAt = root?.finishedAt ?? lastFinished?.finishedAt;
+        return { runId, nodes: sorted, roots: buildTraceTree(sorted), status, startedAt, finishedAt };
+      })
+      .sort((left, right) => Date.parse(right.startedAt) - Date.parse(left.startedAt));
+  }, [nodes]);
+  const selectedNode = useMemo(() => {
+    if (selectedNodeId) {
+      const existing = nodes.find((node) => node.id === selectedNodeId);
+      if (existing) return existing;
+    }
+    const activeGroup = runGroups.find((group) => group.runId === activeRunId) ?? runGroups[0];
+    return activeGroup?.nodes.find((node) => node.nodeType === "run") ?? activeGroup?.nodes[0];
+  }, [activeRunId, nodes, runGroups, selectedNodeId]);
+  useEffect(() => {
+    if (!selectedNodeId && selectedNode) setSelectedNodeId(selectedNode.id);
+    if (selectedNodeId && !nodes.some((node) => node.id === selectedNodeId)) setSelectedNodeId(selectedNode?.id);
+  }, [nodes, selectedNode, selectedNodeId]);
+  const copyAll = () => {
+    void navigator.clipboard.writeText(JSON.stringify(nodes, null, 2));
+  };
+  if (nodes.length === 0) {
+    return (
+      <div className="rounded-xl border border-dashed border-border/60 bg-muted/20 px-4 py-4 text-sm text-muted-foreground">
+        当前会话还没有 trace。
+      </div>
+    );
+  }
   return (
     <div className="space-y-3">
-      <div className="space-y-2">
-        {resultActivities.map((activity) => {
-          const active = selectedActivity?.id === activity.id;
-          return (
-            <button
-              key={activity.id}
-              type="button"
-              className={cn(
-                "w-full rounded-lg border px-3 py-2.5 text-left transition",
-                active ? "border-accent/35 bg-accent/10" : "border-border/50 bg-panel/70 hover:bg-muted/35",
-              )}
-              onClick={() => setSelectedActivityId(activity.id)}
-            >
-              <div className="flex items-center gap-2">
-                <FileText className="size-3.5 shrink-0 text-accent" />
-                <div className="min-w-0 flex-1 truncate text-[13px] font-semibold">
-                  {activity.documentTitle || activity.collectionName || "文档库"}
-                </div>
-              </div>
-              <div className="mt-1 flex items-center justify-between gap-2 text-[11px] text-muted-foreground">
-                <span>{documentActivityActionLabel(activity.action)}</span>
-                <span>{formatTime(activity.updatedAt)}</span>
-              </div>
-              {activity.collectionName && activity.documentTitle && (
-                <div className="mt-1 truncate text-[11px] text-muted-foreground/80">{activity.collectionName}</div>
-              )}
-            </button>
-          );
-        })}
+      <div className="grid min-h-8 grid-cols-[minmax(0,1fr)_28px] items-center gap-2">
+        <div className="min-w-0 truncate text-xs text-muted-foreground">{runGroups.length} 轮 trace</div>
+        <button
+          type="button"
+          className="flex size-7 shrink-0 items-center justify-center rounded-md text-muted-foreground transition hover:bg-muted/50 hover:text-foreground"
+          onClick={copyAll}
+          title="复制全部 trace"
+          aria-label="复制全部 trace"
+        >
+          <Copy className="size-3.5" />
+        </button>
       </div>
+      {runGroups.map((group) => (
+        <TraceRunGroup
+          key={group.runId}
+          group={group}
+          active={group.runId === activeRunId}
+          selectedNodeId={selectedNode?.id}
+          onSelectNode={(node) => setSelectedNodeId(node.id)}
+        />
+      ))}
+      <TraceDetailPanel node={selectedNode} />
+    </div>
+  );
+}
 
-      <div className="rounded-xl border border-border/55 bg-panel/70 p-3">
-        <div className="mb-2 flex items-center justify-between gap-2">
-          <div className="min-w-0 truncate text-[13px] font-semibold">
-            {selectedActivity?.documentTitle || selectedActivity?.collectionName || "文档结果"}
-          </div>
-          <span className="shrink-0 text-[11px] text-muted-foreground">
-            {selectedActivity ? documentActivityActionLabel(selectedActivity.action) : ""}
+function TraceRunGroup({
+  group,
+  active,
+  selectedNodeId,
+  onSelectNode,
+}: {
+  group: {
+    runId: string;
+    nodes: TraceNode[];
+    roots: TraceTreeNode[];
+    status: string;
+    startedAt: string;
+    finishedAt?: string;
+  };
+  active: boolean;
+  selectedNodeId?: string;
+  onSelectNode: (node: TraceNode) => void;
+}) {
+  const [open, setOpen] = useState(active);
+  const copyRun = () => {
+    void navigator.clipboard.writeText(JSON.stringify(group.nodes, null, 2));
+  };
+  const duration = traceDuration({
+    ...group.nodes[0],
+    startedAt: group.startedAt,
+    finishedAt: group.finishedAt,
+  });
+  const treeData = group.roots.map((node) => traceNodeToTreeItem(node, group.nodes, onSelectNode));
+  return (
+    <div
+      className={cn(
+        "relative rounded-lg border border-border/25 bg-panel/10 py-1.5 transition hover:border-border/45 hover:bg-muted/10",
+        active && "border-accent/30 bg-accent/[0.025] before:absolute before:bottom-2 before:left-0 before:top-2 before:w-px before:bg-accent/65",
+      )}
+    >
+      <div className="group grid min-h-8 grid-cols-[18px_8px_minmax(0,1fr)_38px_24px] items-center gap-2 px-2 py-1">
+        <button
+          type="button"
+          className="flex size-[18px] items-center justify-center rounded text-muted-foreground transition hover:bg-muted/50 hover:text-foreground"
+          onClick={() => setOpen((value) => !value)}
+          aria-label={open ? "折叠运行 trace" : "展开运行 trace"}
+        >
+          {open ? <ChevronDown className="size-3.5" /> : <ChevronRight className="size-3.5" />}
+        </button>
+        <span className={cn("size-1.5 rounded-full", traceStatusDotTone(group.status))} />
+        <button type="button" className="min-w-0 text-left" onClick={() => setOpen((value) => !value)}>
+          <span className="block truncate text-[12px] font-medium leading-4 text-foreground">{group.runId}</span>
+          <span className="block truncate text-[10px] leading-3 text-muted-foreground/90">
+            {formatTime(group.startedAt)}
+            {active ? " · 当前" : ""}
           </span>
+        </button>
+        <span className="text-right text-[10px] text-muted-foreground">{duration}</span>
+        <button
+          type="button"
+          className="flex size-5 items-center justify-center rounded text-muted-foreground/70 transition hover:bg-muted/50 hover:text-foreground"
+          onClick={(event) => {
+            event.stopPropagation();
+            copyRun();
+          }}
+          title="复制本轮 trace"
+          aria-label="复制本轮 trace"
+        >
+          <Copy className="size-3.5" />
+        </button>
+      </div>
+      {open && (
+        <div className="mt-1 px-2 pb-1">
+          <AppFileTree
+            data={treeData}
+            height={Math.min(360, Math.max(72, treeData.length * 36 + 48))}
+            selection={selectedNodeId}
+          />
         </div>
-        {selectedActivity?.action === "delete_document" ? (
-          <div className="text-xs leading-5 text-muted-foreground">
-            该文档已删除，无法查看正文。{selectedActivity.detail ? ` ${selectedActivity.detail}` : ""}
-          </div>
-        ) : selectedActivity?.documentId ? (
-          documentQuery.isLoading ? (
-            <div className="text-xs text-muted-foreground">正在加载文档内容...</div>
-          ) : selectedDocument ? (
-            <div className="max-h-[360px] overflow-y-auto rounded-lg bg-background/35 px-3 py-2">
-              {selectedDocument.summary && (
-                <div className="mb-2 border-b border-border/50 pb-2 text-xs leading-5 text-muted-foreground">
-                  {selectedDocument.summary}
-                </div>
-              )}
-              <div className="markdown-body text-xs">
-                <XMarkdown content={selectedDocument.content} />
+      )}
+    </div>
+  );
+}
+
+type TraceBrowserGroup = {
+  conversation: Conversation;
+  messages: Message[];
+  nodes: TraceNode[];
+  runs: {
+    runId: string;
+    nodes: TraceNode[];
+    roots: TraceTreeNode[];
+    startedAt: string;
+    status: string;
+  }[];
+};
+
+type TraceBrowserRun = TraceBrowserGroup["runs"][number] & {
+  conversation: Conversation;
+};
+
+function TraceBrowserPanel({
+  traceNodesByConversationId,
+}: {
+  traceNodesByConversationId: Record<string, TraceNode[]>;
+}) {
+  const [query, setQuery] = useState("");
+  const [page, setPage] = useState(0);
+  const [selectedRunId, setSelectedRunId] = useState<string | undefined>();
+  const [selectedNodeId, setSelectedNodeId] = useState<string | undefined>();
+  const pageSize = 20;
+  const traceSearchQuery = useQuery({
+    queryKey: ["trace-search", query.trim(), page],
+    queryFn: () => commands.searchTraceNodes(query.trim(), pageSize, page * pageSize),
+  });
+  const searchResult = traceSearchQuery.data;
+
+  const groups = useMemo<TraceBrowserGroup[]>(() => {
+    return (searchResult?.items ?? [])
+      .map((item) => {
+        const conversation = item.conversation;
+        const nodes = item.nodes;
+        const runMap = new Map<string, TraceNode[]>();
+        for (const node of nodes) {
+          const runId = node.runId ?? node.traceId;
+          runMap.set(runId, [...(runMap.get(runId) ?? []), node]);
+        }
+        const runs = [...runMap.entries()]
+          .map(([runId, runNodes]) => {
+            const sorted = [...runNodes].sort((left, right) => Date.parse(left.startedAt) - Date.parse(right.startedAt));
+            const root = sorted.find((node) => node.nodeType === "run");
+            return {
+              runId,
+              nodes: sorted,
+              roots: buildTraceTree(sorted),
+              startedAt: sorted[0]?.startedAt ?? conversation.updatedAt,
+              status: root?.status ?? sorted[sorted.length - 1]?.status ?? "done",
+            };
+          })
+          .sort((left, right) => Date.parse(right.startedAt) - Date.parse(left.startedAt));
+        return { conversation, messages: [], nodes, runs };
+      })
+      .filter((group) => group.runs.length > 0);
+  }, [searchResult]);
+
+  const selectedNode = useMemo(() => {
+    if (selectedNodeId) {
+      for (const group of groups) {
+        const node = group.nodes.find((item) => item.id === selectedNodeId);
+        if (node) return node;
+      }
+      for (const nodes of Object.values(traceNodesByConversationId)) {
+        const node = nodes.find((item) => item.id === selectedNodeId);
+        if (node) return node;
+      }
+    }
+    const selectedRun = groups.flatMap((group) => group.runs).find((run) => run.runId === selectedRunId);
+    return selectedRun?.nodes[0];
+  }, [groups, selectedNodeId, selectedRunId, traceNodesByConversationId]);
+  const runs = useMemo<TraceBrowserRun[]>(
+    () => groups.flatMap((group) => group.runs.map((run) => ({ ...run, conversation: group.conversation }))),
+    [groups],
+  );
+  const selectedRun = runs.find((run) => run.runId === selectedRunId);
+  const treeData = useMemo<AppTreeNode[]>(
+    () => selectedRun?.roots.map((node) => traceNodeToTreeItem(node, selectedRun.nodes, (next) => setSelectedNodeId(next.id))) ?? [],
+    [selectedRun],
+  );
+
+  useEffect(() => {
+    if (!selectedRunId) return;
+    if (!selectedRun) setSelectedRunId(undefined);
+  }, [selectedRun, selectedRunId]);
+  useEffect(() => {
+    setPage(0);
+    setSelectedRunId(undefined);
+    setSelectedNodeId(undefined);
+  }, [query]);
+
+  const copyNodePackage = (node: TraceNode) => {
+    const nodes =
+      traceNodesByConversationId[node.conversationId] ??
+      runs.find((run) => run.runId === node.runId)?.nodes ??
+      [];
+    void navigator.clipboard.writeText(JSON.stringify(tracePackage(nodes, node), null, 2));
+  };
+
+  const openRun = (run: TraceBrowserRun) => {
+    setSelectedRunId(run.runId);
+    setSelectedNodeId(run.nodes[0]?.id);
+  };
+
+  const closeRun = () => {
+    setSelectedRunId(undefined);
+    setSelectedNodeId(undefined);
+  };
+
+  return (
+    <SettingsPanel wide title="Trace" description="按 trace id、会话名称或消息内容检索运行观测数据。">
+      <div className="mb-3">
+        <input
+          value={query}
+          onChange={(event) => setQuery(event.target.value)}
+          placeholder="搜索 trace、会话、消息..."
+          className="h-9 w-full rounded-lg border bg-panel-strong px-3 text-sm outline-none transition placeholder:text-muted-foreground focus:border-accent/40"
+        />
+      </div>
+      <div className="flex h-[min(580px,calc(100vh-270px))] min-h-[430px] flex-col overflow-hidden rounded-xl border bg-background/55">
+        {!selectedRun ? (
+          <>
+            <div className="min-h-0 flex-1 overflow-auto">
+            {traceSearchQuery.isLoading ? (
+              <div className="m-3 rounded-lg border border-dashed bg-muted/20 px-3 py-4 text-sm text-muted-foreground">
+                正在搜索 trace...
               </div>
+            ) : runs.length === 0 ? (
+              <div className="m-3 rounded-lg border border-dashed bg-muted/20 px-3 py-4 text-sm text-muted-foreground">
+                没有匹配的 trace。
+              </div>
+            ) : (
+              <table className="w-full table-fixed text-left text-sm">
+                <thead className="sticky top-0 z-10 border-b bg-background/95 text-xs text-muted-foreground backdrop-blur">
+                  <tr>
+                    <th className="w-[22.5%] px-2 py-2 font-medium">Run</th>
+                    <th className="w-[22.5%] px-2 py-2 font-medium">请求时间</th>
+                    <th className="w-[22.5%] px-2 py-2 font-medium">请求内容</th>
+                    <th className="w-[22.5%] px-2 py-2 font-medium">会话</th>
+                    <th className="w-[10%] px-2 py-2 text-right font-medium">状态</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {runs.map((run) => (
+                    <tr
+                      key={run.runId}
+                      className="cursor-pointer border-b border-border/30 transition hover:bg-muted/30"
+                      onClick={() => openRun(run)}
+                    >
+                      <td className="min-w-0 px-2 py-2">
+                        <CompactIdText value={run.runId} className="font-mono text-xs text-foreground" />
+                        <CompactIdText value={run.nodes[0]?.traceId} className="text-xs text-muted-foreground" />
+                      </td>
+                      <td className="whitespace-nowrap px-2 py-2 text-xs text-muted-foreground">{formatDateTime(run.startedAt)}</td>
+                      <td className="min-w-0 px-2 py-2">
+                        <TooltipText value={traceRunInputPreview(run)} className="block min-w-0 truncate text-sm text-foreground">
+                          {traceRunInputPreview(run) || "无输入"}
+                        </TooltipText>
+                      </td>
+                      <td className="min-w-0 px-2 py-2">
+                        <TooltipText value={run.conversation.title} className="block min-w-0 truncate font-medium text-foreground">
+                          {run.conversation.title}
+                        </TooltipText>
+                        <CompactIdText value={run.conversation.id} className="text-xs text-muted-foreground" />
+                      </td>
+                      <td className="px-2 py-2 text-right">
+                        <span className={cn("inline-flex rounded-full border px-2 py-0.5 text-xs", traceStatusTone(run.status))}>
+                          {run.status}
+                        </span>
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            )}
+            </div>
+            <div className="flex items-center justify-between border-t px-3 py-2 text-xs text-muted-foreground">
+            <span>{searchResult?.total ?? 0} runs</span>
+            <div className="flex items-center gap-1">
+              <Button size="sm" variant="ghost" disabled={page === 0 || traceSearchQuery.isFetching} onClick={() => setPage((value) => Math.max(0, value - 1))}>
+                上页
+              </Button>
+              <span className="px-1">{page + 1}</span>
+              <Button
+                size="sm"
+                variant="ghost"
+                disabled={traceSearchQuery.isFetching || ((page + 1) * pageSize >= (searchResult?.total ?? 0))}
+                onClick={() => setPage((value) => value + 1)}
+              >
+                下页
+              </Button>
+            </div>
+            </div>
+          </>
+        ) : (
+          <div className="grid min-h-0 flex-1 grid-cols-[340px_minmax(0,1fr)]">
+            <aside className="flex min-h-0 flex-col border-r">
+              <div className="flex items-center justify-between gap-2 border-b px-3 py-2">
+                <button type="button" className="inline-flex items-center gap-1.5 text-sm text-muted-foreground transition hover:text-foreground" onClick={closeRun}>
+                  <ArrowLeft className="size-3.5" />
+                  返回 runs
+                </button>
+                <Button size="sm" variant="ghost" onClick={() => void navigator.clipboard.writeText(JSON.stringify(selectedRun.nodes, null, 2))}>
+                  <Copy className="size-3.5" />
+                  复制本轮
+                </Button>
+              </div>
+              <div className="min-h-0 flex-1 px-3 py-2">
+                <AppFileTree data={treeData} height="100%" selection={selectedNode?.id} />
+              </div>
+            </aside>
+            <section className="min-h-0 overflow-y-auto p-3">
+          {selectedNode ? (
+            <div className="space-y-2">
+              <div className="grid grid-cols-[minmax(0,1fr)_auto] items-start gap-3 border-b border-border/35 pb-2">
+                <div className="min-w-0 max-w-[min(100%,34rem)]">
+                  <div className="truncate text-sm font-semibold">{selectedNode.label}</div>
+                  <div className="truncate text-xs text-muted-foreground">{selectedNode.id}</div>
+                </div>
+                <Button size="sm" variant="ghost" className="shrink-0 whitespace-nowrap" onClick={() => copyNodePackage(selectedNode)}>
+                  <Copy className="size-3.5" />
+                  复制 trace
+                </Button>
+              </div>
+              <TraceDetailPanel node={selectedNode} />
             </div>
           ) : (
-            <div className="text-xs leading-5 text-muted-foreground">没有找到该文档，可能已经被删除。</div>
-          )
-        ) : (
-          <div className="text-xs leading-5 text-muted-foreground">
-            {selectedActivity?.detail || "这是文档合集操作，没有单篇文档正文。"}
+            <div className="rounded-lg border border-dashed bg-muted/20 px-4 py-6 text-sm text-muted-foreground">
+              选择左侧 trace 节点查看详情。
+            </div>
+          )}
+            </section>
           </div>
         )}
       </div>
-    </div>
+    </SettingsPanel>
+  );
+}
+
+type ActiveDocumentNode = {
+  id?: string;
+  title: string;
+  action: string;
+  status: string;
+  createdAt: string;
+  updatedAt: string;
+  deleted: boolean;
+  createdCount: number;
+  readCount: number;
+  updateCount: number;
+  deleteCount: number;
+};
+
+type ActiveDocumentCollectionNode = {
+  id?: string;
+  name: string;
+  action: string;
+  status: string;
+  updatedAt: string;
+  documents: ActiveDocumentNode[];
+};
+
+function documentActivityMarkerLabel(action: string) {
+  switch (action) {
+    case "create_document":
+      return "新";
+    case "update_document":
+      return "改";
+    case "delete_document":
+      return "删";
+    case "read_document":
+      return "读";
+    default:
+      return "触";
+  }
+}
+
+function documentActivityBadgeTone(action: string, status: string) {
+  if (status === "error") return "border-destructive/30 bg-destructive/10 text-destructive";
+  switch (action) {
+    case "create_document":
+      return "border-emerald-500/35 bg-emerald-500/10 text-emerald-600 dark:text-emerald-300";
+    case "update_document":
+      return "border-accent/35 bg-accent/10 text-accent";
+    case "delete_document":
+      return "border-destructive/35 bg-destructive/10 text-destructive";
+    default:
+      return "border-border/60 bg-muted/35 text-muted-foreground";
+  }
+}
+
+function recordDocumentActivityCount(
+  stats: Pick<ActiveDocumentNode, "createdCount" | "readCount" | "updateCount" | "deleteCount">,
+  action: string,
+) {
+  switch (action) {
+    case "create_document":
+      stats.createdCount += 1;
+      break;
+    case "read_document":
+      stats.readCount += 1;
+      break;
+    case "update_document":
+      stats.updateCount += 1;
+      break;
+    case "delete_document":
+      stats.deleteCount += 1;
+      break;
+  }
+}
+
+function buildActiveDocumentCollections(activities: DocumentActivity[]) {
+  const collections = new Map<string, ActiveDocumentCollectionNode>();
+  const documents = new Map<string, ActiveDocumentNode>();
+  const documentCollectionKeys = new Map<string, string>();
+  const relevant = activities
+    .filter((activity) => activity.collectionId || activity.documentId)
+    .sort((left, right) => Date.parse(left.createdAt) - Date.parse(right.createdAt));
+
+  for (const activity of relevant) {
+    const collectionKey = activity.collectionId ?? `collection:${activity.collectionName ?? "unknown"}`;
+    const collection = collections.get(collectionKey) ?? {
+      id: activity.collectionId,
+      name: activity.collectionName || "未命名文档集合",
+      action: activity.action,
+      status: activity.status,
+      updatedAt: activity.updatedAt,
+      documents: [],
+    };
+    collection.name = activity.collectionName || collection.name;
+    if (Date.parse(activity.updatedAt) >= Date.parse(collection.updatedAt)) {
+      collection.action = activity.action;
+      collection.status = activity.status;
+      collection.updatedAt = activity.updatedAt;
+    }
+    collections.set(collectionKey, collection);
+
+    if (activity.documentId || activity.documentTitle) {
+      const documentKey = activity.documentId ?? `${collectionKey}:${activity.documentTitle}`;
+      const existing = documents.get(documentKey) ?? {
+        id: activity.documentId,
+        title: activity.documentTitle || "未命名文档",
+        action: activity.action,
+        status: activity.status,
+        createdAt: activity.documentCreatedAt || activity.createdAt,
+        updatedAt: activity.updatedAt,
+        deleted: activity.action === "delete_document",
+        createdCount: 0,
+        readCount: 0,
+        updateCount: 0,
+        deleteCount: 0,
+      };
+      existing.id = activity.documentId ?? existing.id;
+      existing.title = activity.documentTitle || existing.title;
+      existing.createdAt = activity.documentCreatedAt || existing.createdAt;
+      recordDocumentActivityCount(existing, activity.action);
+      if (Date.parse(activity.updatedAt) >= Date.parse(existing.updatedAt)) {
+        existing.action = activity.action;
+        existing.status = activity.status;
+        existing.updatedAt = activity.updatedAt;
+        existing.deleted = activity.action === "delete_document";
+      }
+      documents.set(documentKey, existing);
+      documentCollectionKeys.set(documentKey, collectionKey);
+    }
+  }
+
+  for (const [documentKey, document] of documents.entries()) {
+    const collectionKey = documentCollectionKeys.get(documentKey);
+    if (!collectionKey) continue;
+    const collection = collections.get(collectionKey);
+    if (!collection) continue;
+    collection.documents.push(document);
+  }
+
+  return [...collections.values()]
+    .map((collection) => ({
+      ...collection,
+      documents: collection.documents.sort((left, right) => Date.parse(left.createdAt) - Date.parse(right.createdAt)),
+    }))
+    .sort((left, right) => Date.parse(right.updatedAt) - Date.parse(left.updatedAt));
+}
+
+function DocumentPanelJumpButton({
+  label,
+  onClick,
+}: {
+  label: string;
+  onClick: () => void;
+}) {
+  return (
+    <Tooltip.Provider delayDuration={180}>
+      <Tooltip.Root>
+        <Tooltip.Trigger asChild>
+          <button
+            type="button"
+            className="flex size-6 shrink-0 items-center justify-center rounded-md text-muted-foreground transition hover:bg-muted/50 hover:text-accent"
+            onClick={(event) => {
+              event.stopPropagation();
+              onClick();
+            }}
+            aria-label={label}
+          >
+            <ExternalLink className="size-3.5" />
+          </button>
+        </Tooltip.Trigger>
+        <Tooltip.Portal>
+          <Tooltip.Content
+            side="left"
+            sideOffset={8}
+            className="z-[90] max-w-[260px] rounded-lg border border-border/70 bg-panel-strong px-3 py-2 text-xs leading-5 text-foreground shadow-xl"
+          >
+            模型触达；全部见文档库。
+            <Tooltip.Arrow className="fill-panel-strong" />
+          </Tooltip.Content>
+        </Tooltip.Portal>
+      </Tooltip.Root>
+    </Tooltip.Provider>
+  );
+}
+
+function DocumentOperationMarkers({ document }: { document: ActiveDocumentNode }) {
+  const markers = [
+    document.createdCount > 0 && { key: "create", label: "新", tone: "create_document" },
+    document.deleteCount > 0 && { key: "delete", label: "删", tone: "delete_document" },
+    document.readCount > 0 && { key: "read", label: `读${document.readCount}`, tone: "read_document" },
+    document.updateCount > 0 && { key: "update", label: `改${document.updateCount}`, tone: "update_document" },
+  ].filter(Boolean) as { key: string; label: string; tone: string }[];
+  const visibleMarkers =
+    markers.length > 0
+      ? markers
+      : [{ key: "touch", label: documentActivityMarkerLabel(document.action), tone: document.action }];
+  if (document.status === "error") {
+    visibleMarkers.unshift({ key: "error", label: "错", tone: document.action });
+  }
+  return (
+    <span className="flex shrink-0 items-center gap-1">
+      {visibleMarkers.map((marker) => (
+        <span
+          key={marker.key}
+          className={cn(
+            "rounded-full border px-1.5 py-0.5 text-[10px] leading-3",
+            documentActivityBadgeTone(marker.tone, marker.key === "error" ? "error" : document.status),
+          )}
+        >
+          {marker.label}
+        </span>
+      ))}
+    </span>
+  );
+}
+
+function ActiveDocumentPanel({
+  activities,
+  onOpenDocumentPreview,
+  onOpenDocumentLibrary,
+}: {
+  activities: DocumentActivity[];
+  onOpenDocumentPreview: (target: DocumentPreviewTarget) => void;
+  onOpenDocumentLibrary: (focus?: Omit<DocumentLibraryFocus, "focusKey">) => void;
+}) {
+  const collections = useMemo(() => buildActiveDocumentCollections(activities), [activities]);
+  const treeData = useMemo<AppTreeNode[]>(
+    () =>
+      collections.map((collection) => ({
+        id: `collection:${collection.id ?? collection.name}`,
+        label: collection.name,
+        meta: `collection · ${collection.documents.length} docs · ${formatTime(collection.updatedAt)}`,
+        status: collection.status,
+        action: (
+          <DocumentPanelJumpButton
+            label="在文档库中查看集合"
+            onClick={() => onOpenDocumentLibrary({ collectionId: collection.id })}
+          />
+        ),
+        children: collection.documents.map((document) => ({
+          id: `document:${document.id ?? document.title}`,
+          label: document.title,
+          meta: `document · ${formatTime(document.updatedAt)}`,
+          status: document.status,
+          onSelect: () =>
+            onOpenDocumentPreview({
+              documentId: document.id,
+              title: document.title,
+              collectionName: collection.name,
+              deleted: document.deleted,
+            }),
+          action: <DocumentOperationMarkers document={document} />,
+        })),
+      })),
+    [collections, onOpenDocumentLibrary, onOpenDocumentPreview],
+  );
+
+  if (collections.length === 0) {
+    return (
+      <div className="rounded-xl border border-dashed border-border/60 bg-muted/20 px-4 py-4 text-sm text-muted-foreground">
+        当前会话还没有活跃文档。
+      </div>
+    );
+  }
+
+  return <AppFileTree data={treeData} height="100%" className="min-h-[360px]" />;
+}
+
+function DocumentPreviewDialog({
+  preview,
+  onOpenChange,
+}: {
+  preview?: DocumentPreviewTarget;
+  onOpenChange: (open: boolean) => void;
+}) {
+  const theme = useAppStore((state) => state.theme);
+  const documentQuery = useQuery({
+    queryKey: ["document-preview", preview?.documentId],
+    enabled: Boolean(preview?.documentId && !preview.deleted),
+    queryFn: () => commands.getDocument(preview!.documentId!),
+  });
+  const document = documentQuery.data;
+
+  return (
+    <Dialog.Root open={!!preview} onOpenChange={onOpenChange} modal={false}>
+      {preview && <div className="absolute inset-0 z-[71] bg-background/75 backdrop-blur-md" />}
+      <Dialog.Content
+        className="absolute inset-4 z-[72] flex flex-col overflow-hidden rounded-xl border border-border/70 bg-panel-strong shadow-2xl outline-none max-sm:inset-3"
+        onInteractOutside={(event) => event.preventDefault()}
+      >
+        <div className="flex items-start gap-3 border-b border-border/50 px-4 py-3">
+          <FileText className="mt-0.5 size-4 shrink-0 text-accent" />
+          <div className="min-w-0 flex-1">
+            <Dialog.Title className="truncate text-sm font-semibold">{preview?.title ?? "文档"}</Dialog.Title>
+            {preview?.collectionName && (
+              <Dialog.Description className="mt-0.5 truncate text-xs text-muted-foreground">
+                {preview.collectionName}
+              </Dialog.Description>
+            )}
+          </div>
+          <Dialog.Close asChild>
+            <button
+              type="button"
+              className="flex size-7 shrink-0 items-center justify-center rounded-lg text-muted-foreground transition hover:bg-muted/50 hover:text-foreground"
+              aria-label="关闭文档预览"
+            >
+              <X className="size-4" />
+            </button>
+          </Dialog.Close>
+        </div>
+        <div className="min-h-0 flex-1 overflow-y-auto px-4 py-3">
+          {preview?.deleted ? (
+            <div className="rounded-lg border border-dashed border-border/60 bg-muted/20 px-4 py-4 text-sm leading-6 text-muted-foreground">
+              该文档已删除，无法查看正文。
+            </div>
+          ) : preview?.documentId ? (
+            documentQuery.isLoading ? (
+              <div className="text-sm text-muted-foreground">正在加载文档内容...</div>
+            ) : document ? (
+              <div>
+                {document.summary && (
+                  <div className="mb-3 rounded-lg border border-border/45 bg-muted/25 px-3 py-2 text-xs leading-5 text-muted-foreground">
+                    {document.summary}
+                  </div>
+                )}
+                <div className="markdown-body text-sm">
+                  <XMarkdown
+                    className={cn(theme === "dark" ? "x-markdown-dark" : "x-markdown-light")}
+                    content={document.content}
+                  />
+                </div>
+              </div>
+            ) : (
+              <div className="rounded-lg border border-dashed border-border/60 bg-muted/20 px-4 py-4 text-sm leading-6 text-muted-foreground">
+                没有找到该文档，可能已经被删除。
+              </div>
+            )
+          ) : (
+            <div className="rounded-lg border border-dashed border-border/60 bg-muted/20 px-4 py-4 text-sm leading-6 text-muted-foreground">
+              该条目没有可读取的文档正文。
+            </div>
+          )}
+        </div>
+      </Dialog.Content>
+    </Dialog.Root>
   );
 }
 
@@ -1919,17 +3042,19 @@ function Inspector({
   onAgentDeleted,
   onMcpServerSaved,
   onMcpServerDeleted,
+  traceNodesByConversationId,
 }: {
   providers: ReturnType<typeof useAppStore.getState>["providers"];
   agents: ReturnType<typeof useAppStore.getState>["agents"];
   servers: ReturnType<typeof useAppStore.getState>["mcpServers"];
+  traceNodesByConversationId: Record<string, TraceNode[]>;
   onProviderSaved: (provider: ProviderConfig) => void;
   onAgentSaved: (agent: AgentDefinition) => void;
   onAgentDeleted: (agentId: string) => void;
   onMcpServerSaved: (server: McpServerConfig) => void;
   onMcpServerDeleted: (serverId: string) => void;
 }) {
-  const [activeSection, setActiveSection] = useState<"providers" | "agents" | "mcp" | "appearance">("providers");
+  const [activeSection, setActiveSection] = useState<"providers" | "agents" | "mcp" | "trace" | "appearance">("providers");
   const [providerDraft, setProviderDraft] = useState({
     id: undefined as string | undefined,
     secretRef: undefined as string | undefined,
@@ -1973,6 +3098,7 @@ function Inspector({
     { id: "providers" as const, label: "供应商", icon: Cloud },
     { id: "agents" as const, label: "智能体", icon: Bot },
     { id: "mcp" as const, label: "工具", icon: Server },
+    { id: "trace" as const, label: "Trace", icon: Activity },
     { id: "appearance" as const, label: "外观", icon: BrainCircuit },
   ];
   const parsedModelIds = providerDraft.modelIds
@@ -2548,6 +3674,12 @@ function Inspector({
             </div>
           </SettingsPanel>
         )}
+
+        {activeSection === "trace" && (
+          <TraceBrowserPanel
+            traceNodesByConversationId={traceNodesByConversationId}
+          />
+        )}
       </section>
     </div>
   );
@@ -2592,7 +3724,8 @@ function BuiltInToolsCard() {
   );
 }
 
-function DocumentLibrarySettings({ embedded = false }: { embedded?: boolean }) {
+function DocumentLibrarySettings({ embedded = false, focus }: { embedded?: boolean; focus?: DocumentLibraryFocus }) {
+  const theme = useAppStore((state) => state.theme);
   const [selectedCollectionId, setSelectedCollectionId] = useState<string | undefined>();
   const [selectedDocumentId, setSelectedDocumentId] = useState<string | undefined>();
   const [modalMode, setModalMode] = useState<"collection" | "document" | "import" | undefined>();
@@ -2610,36 +3743,58 @@ function DocumentLibrarySettings({ embedded = false }: { embedded?: boolean }) {
     queryFn: () => commands.listDocumentCollections(),
   });
   const collections = collectionsQuery.data ?? [];
-  const selectedCollection = collections.find((collection) => collection.id === selectedCollectionId) ?? collections[0];
+  const selectedCollection = selectedCollectionId
+    ? collections.find((collection) => collection.id === selectedCollectionId)
+    : undefined;
+  const selectedCollectionForWrite = selectedCollection ?? collections[0];
   useEffect(() => {
-    if (!selectedCollectionId && collections[0]) setSelectedCollectionId(collections[0].id);
-  }, [collections, selectedCollectionId]);
+    if (!focus) return;
+    if (focus.collectionId) setSelectedCollectionId(focus.collectionId);
+    if (focus.documentId) setSelectedDocumentId(focus.documentId);
+    if (focus.collectionId && !focus.documentId) setSelectedDocumentId(undefined);
+  }, [focus?.focusKey]);
   const documentsQuery = useQuery({
-    queryKey: ["documents", selectedCollection?.id],
-    enabled: Boolean(selectedCollection?.id),
-    queryFn: () => commands.listDocuments(selectedCollection!.id),
+    queryKey: ["documents", selectedCollectionForWrite?.id],
+    enabled: Boolean(selectedCollectionForWrite?.id),
+    queryFn: () => commands.listDocuments(selectedCollectionForWrite!.id),
   });
   const documents = documentsQuery.data ?? [];
-  const selectedDocument = documents.find((document) => document.id === selectedDocumentId) ?? documents[0];
+  const documentQueries = useQueries({
+    queries: collections.map((collection) => ({
+      queryKey: ["documents", collection.id],
+      queryFn: () => commands.listDocuments(collection.id),
+    })),
+  });
+  const documentsByCollectionId = useMemo(() => {
+    const next = new Map<string, LibraryDocument[]>();
+    collections.forEach((collection, index) => {
+      next.set(collection.id, documentQueries[index]?.data ?? []);
+    });
+    return next;
+  }, [collections, documentQueries]);
+  const selectedDocument = selectedDocumentId
+    ? documents.find((document) => document.id === selectedDocumentId)
+    : undefined;
   useEffect(() => {
-    if (!selectedDocumentId && documents[0]) setSelectedDocumentId(documents[0].id);
     if (selectedDocumentId && documents.length > 0 && !documents.some((document) => document.id === selectedDocumentId)) {
-      setSelectedDocumentId(documents[0].id);
+      setSelectedDocumentId(undefined);
     }
   }, [documents, selectedDocumentId]);
   const refresh = async () => {
     await collectionsQuery.refetch();
-    await documentsQuery.refetch();
+    await Promise.all([documentsQuery.refetch(), ...documentQueries.map((query) => query.refetch())]);
   };
   const startNewCollection = () => {
     setCollectionDraft({ name: "", description: "" });
     setModalMode("collection");
   };
   const startNewDocument = () => {
+    if (!selectedCollectionId && selectedCollectionForWrite) setSelectedCollectionId(selectedCollectionForWrite.id);
     clearDocumentDraft();
     setModalMode("document");
   };
   const startImportDocument = () => {
+    if (!selectedCollectionId && selectedCollectionForWrite) setSelectedCollectionId(selectedCollectionForWrite.id);
     clearDocumentDraft();
     setModalMode("import");
   };
@@ -2666,10 +3821,10 @@ function DocumentLibrarySettings({ embedded = false }: { embedded?: boolean }) {
   };
   const clearDocumentDraft = () => setDocumentDraft({ id: undefined, title: "", content: "", summary: "", importPath: "" });
   const saveDocument = async () => {
-    if (!selectedCollection || !documentDraft.title.trim() || !documentDraft.content.trim()) return;
+    if (!selectedCollectionForWrite || !documentDraft.title.trim() || !documentDraft.content.trim()) return;
     const saved = await commands.saveDocument({
       id: documentDraft.id,
-      collectionId: selectedCollection.id,
+      collectionId: selectedCollectionForWrite.id,
       title: documentDraft.title.trim(),
       content: documentDraft.content,
       summary: documentDraft.summary.trim() || undefined,
@@ -2680,9 +3835,9 @@ function DocumentLibrarySettings({ embedded = false }: { embedded?: boolean }) {
     await refresh();
   };
   const importDocument = async () => {
-    if (!selectedCollection || !documentDraft.importPath.trim()) return;
+    if (!selectedCollectionForWrite || !documentDraft.importPath.trim()) return;
     const imported = await commands.importDocument({
-      collectionId: selectedCollection.id,
+      collectionId: selectedCollectionForWrite.id,
       path: documentDraft.importPath.trim(),
       title: documentDraft.title.trim() || undefined,
       summary: documentDraft.summary.trim() || undefined,
@@ -2699,6 +3854,30 @@ function DocumentLibrarySettings({ embedded = false }: { embedded?: boolean }) {
     setSelectedDocumentId(undefined);
     await documentsQuery.refetch();
   };
+  const documentTreeData = useMemo<AppTreeNode[]>(
+    () =>
+      collections.map((collection) => {
+        const collectionDocuments = documentsByCollectionId.get(collection.id) ?? [];
+        return {
+          id: `collection:${collection.id}`,
+          label: collection.name,
+          meta: `${collectionDocuments.length} docs`,
+          status: "done",
+          onSelect: () => {
+            setSelectedCollectionId(collection.id);
+            setSelectedDocumentId(undefined);
+          },
+          children: collectionDocuments.map((document) => ({
+            id: `document:${document.id}`,
+            label: document.title,
+            meta: "document",
+            status: "done",
+            onSelect: () => setSelectedDocumentId(document.id),
+          })),
+        };
+      }),
+    [collections, documentsByCollectionId],
+  );
 
   const content = (
       <div className={cn("flex min-h-0 flex-col overflow-hidden", embedded ? "h-full" : "h-[min(620px,calc(100vh-210px))] min-h-[480px]")}>
@@ -2707,18 +3886,18 @@ function DocumentLibrarySettings({ embedded = false }: { embedded?: boolean }) {
               <Plus className="size-4" />
               新建合集
             </Button>
-            <Button size="sm" variant="ghost" disabled={!selectedCollection} onClick={startImportDocument}>
+            <Button size="sm" variant="ghost" disabled={!selectedCollectionForWrite} onClick={startImportDocument}>
               <FileText className="size-4" />
               导入文档
             </Button>
-            <Button size="sm" variant="primary" disabled={!selectedCollection} onClick={startNewDocument}>
+            <Button size="sm" variant="primary" disabled={!selectedCollectionForWrite} onClick={startNewDocument}>
               <Plus className="size-4" />
               新建文档
             </Button>
         </div>
 
         <div className="grid min-h-0 flex-1 grid-cols-[300px_minmax(0,1fr)] gap-4">
-          <aside className="min-h-0 overflow-y-auto rounded-xl border bg-background/55 p-3">
+          <aside className="flex min-h-0 flex-col overflow-hidden rounded-xl border bg-background/55 p-3">
             <div className="mb-3 flex items-center justify-between gap-2 px-1">
               <div className="truncate text-sm font-semibold">目录</div>
               <div className="shrink-0 text-[11px] text-muted-foreground">
@@ -2730,54 +3909,12 @@ function DocumentLibrarySettings({ embedded = false }: { embedded?: boolean }) {
                 还没有文档合集。
               </div>
             ) : (
-              <div className="space-y-4">
-                {collections.map((collection) => {
-                  const collectionActive = selectedCollection?.id === collection.id;
-                  const collectionDocuments = collectionActive ? documents : [];
-                  return (
-                    <div key={collection.id} className="space-y-1">
-                      <button
-                        className={cn(
-                          "flex w-full items-center gap-2 rounded-lg px-3 py-2 text-left transition",
-                          collectionActive ? "bg-accent/10 text-accent" : "hover:bg-muted/50",
-                        )}
-                        onClick={() => {
-                          setSelectedCollectionId(collection.id);
-                          setSelectedDocumentId(undefined);
-                        }}
-                      >
-                        <Folder className="size-3.5 shrink-0" />
-                        <span className="min-w-0 flex-1 truncate text-sm font-medium">{collection.name}</span>
-                      </button>
-                      {collectionActive && (
-                        <div className="ml-4 space-y-1 border-l border-border/50 pl-2">
-                          {collectionDocuments.length === 0 ? (
-                            <div className="px-2 py-2 text-xs text-muted-foreground">当前合集还没有文档。</div>
-                          ) : (
-                            collectionDocuments.map((document) => (
-                              <button
-                                key={document.id}
-                                className={cn(
-                                  "flex w-full items-center gap-2 rounded-md px-2 py-1.5 text-left text-xs transition",
-                                  selectedDocument?.id === document.id
-                                    ? "bg-panel-strong shadow-sm"
-                                    : "hover:bg-muted/45",
-                                )}
-                                onClick={() => {
-                                  setSelectedDocumentId(document.id);
-                                }}
-                              >
-                                <FileText className="size-3 shrink-0 text-muted-foreground" />
-                                <span className="min-w-0 flex-1 truncate">{document.title}</span>
-                              </button>
-                            ))
-                          )}
-                        </div>
-                      )}
-                    </div>
-                  );
-                })}
-              </div>
+              <AppFileTree
+                data={documentTreeData}
+                height="100%"
+                className="min-h-0 flex-1"
+                selection={selectedDocument ? `document:${selectedDocument.id}` : selectedCollection ? `collection:${selectedCollection.id}` : undefined}
+              />
             )}
           </aside>
 
@@ -2801,7 +3938,10 @@ function DocumentLibrarySettings({ embedded = false }: { embedded?: boolean }) {
                   </div>
                 </div>
                 <div className="markdown-body">
-                  <XMarkdown content={selectedDocument.content} />
+                  <XMarkdown
+                    className={cn(theme === "dark" ? "x-markdown-dark" : "x-markdown-light")}
+                    content={selectedDocument.content}
+                  />
                 </div>
               </div>
             ) : (
@@ -2891,11 +4031,11 @@ function DocumentLibrarySettings({ embedded = false }: { embedded?: boolean }) {
                     取消
                   </Button>
                   {modalMode === "import" ? (
-                    <Button size="sm" variant="primary" disabled={!selectedCollection || !documentDraft.importPath.trim()} onClick={() => void importDocument()}>
+                    <Button size="sm" variant="primary" disabled={!selectedCollectionForWrite || !documentDraft.importPath.trim()} onClick={() => void importDocument()}>
                       导入
                     </Button>
                   ) : (
-                    <Button size="sm" variant="primary" disabled={!selectedCollection || !documentDraft.title.trim() || !documentDraft.content.trim()} onClick={() => void saveDocument()}>
+                    <Button size="sm" variant="primary" disabled={!selectedCollectionForWrite || !documentDraft.title.trim() || !documentDraft.content.trim()} onClick={() => void saveDocument()}>
                       保存
                     </Button>
                   )}
@@ -3404,18 +4544,20 @@ function SettingsPanel({
   title,
   description,
   children,
+  wide,
 }: {
   title: string;
   description: string;
   children: React.ReactNode;
+  wide?: boolean;
 }) {
   return (
-    <section className="mx-auto max-w-3xl space-y-4">
+    <section className={cn("mx-auto space-y-4", wide ? "max-w-6xl" : "max-w-3xl")}>
       <div>
         <h2 className="text-xl font-semibold tracking-tight">{title}</h2>
         <p className="mt-1 text-sm text-muted-foreground">{description}</p>
       </div>
-      <div className="space-y-4">{children}</div>
+      <div className="space-y-3">{children}</div>
     </section>
   );
 }

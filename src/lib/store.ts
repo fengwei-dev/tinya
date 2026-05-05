@@ -13,6 +13,7 @@ import type {
   ProviderConfig,
   SubagentRun,
   TaskList,
+  TraceNode,
   ToolCall,
 } from "./types";
 
@@ -37,6 +38,7 @@ interface AppState {
   toolCallsByRunId: Record<string, ToolCall[]>;
   subagentRunsByConversationId: Record<string, SubagentRun[]>;
   documentActivitiesByConversationId: Record<string, DocumentActivity[]>;
+  traceNodesByConversationId: Record<string, TraceNode[]>;
   taskListByConversationId: Record<string, TaskList | undefined>;
   approvalsByConversationId: Record<string, McpToolApprovalEvent[]>;
   optionConfirmationsByConversationId: Record<string, OptionConfirmationEvent[]>;
@@ -67,6 +69,7 @@ interface AppState {
   setToolCalls: (conversationId: string, toolCalls: ToolCall[]) => void;
   setSubagentRuns: (conversationId: string, runs: SubagentRun[]) => void;
   setDocumentActivities: (conversationId: string, activities: DocumentActivity[]) => void;
+  setTraceNodes: (conversationId: string, nodes: TraceNode[]) => void;
   setOptionConfirmations: (conversationId: string, confirmations: OptionConfirmationEvent[]) => void;
   setTaskList: (conversationId: string, taskList: TaskList | undefined) => void;
   upsertConversation: (conversation: Conversation) => void;
@@ -85,6 +88,7 @@ interface AppState {
   upsertToolCall: (toolCall: ToolCall) => void;
   upsertSubagentRun: (run: SubagentRun) => void;
   upsertDocumentActivity: (activity: DocumentActivity) => void;
+  upsertTraceNode: (node: TraceNode) => void;
   applyRunEvent: (event: AppRunEvent) => void;
 }
 
@@ -212,6 +216,7 @@ export const useAppStore = create<AppState>((set) => ({
   toolCallsByRunId: {},
   subagentRunsByConversationId: {},
   documentActivitiesByConversationId: {},
+  traceNodesByConversationId: {},
   taskListByConversationId: {},
   approvalsByConversationId: {},
   optionConfirmationsByConversationId: {},
@@ -311,15 +316,40 @@ export const useAppStore = create<AppState>((set) => ({
         ),
       },
     })),
-  setOptionConfirmations: (conversationId, confirmations) =>
+  setTraceNodes: (conversationId, nodes) =>
     set((state) => ({
-      optionConfirmationsByConversationId: {
-        ...state.optionConfirmationsByConversationId,
-        [conversationId]: [...confirmations].sort(
-          (left, right) => Date.parse(left.createdAt) - Date.parse(right.createdAt),
-        ),
+      traceNodesByConversationId: {
+        ...state.traceNodesByConversationId,
+        [conversationId]: [...nodes].sort((left, right) => Date.parse(left.startedAt) - Date.parse(right.startedAt)),
       },
     })),
+  setOptionConfirmations: (conversationId, confirmations) =>
+    set((state) => {
+      const pending = confirmations.filter((item) => !item.resolvedAt);
+      const resolved = confirmations.filter((item) => item.resolvedAt);
+      const resultEntries = resolved.reduce<Record<string, OptionConfirmationEvent[]>>((entries, item) => {
+        const items = entries[item.messageId] ?? state.optionConfirmationResultsByMessageId[item.messageId] ?? [];
+        entries[item.messageId] = [
+          ...items.filter((existing) => existing.confirmationId !== item.confirmationId),
+          item,
+        ].sort((left, right) =>
+          Date.parse(left.resolvedAt ?? left.createdAt) - Date.parse(right.resolvedAt ?? right.createdAt),
+        );
+        return entries;
+      }, {});
+      return {
+        optionConfirmationsByConversationId: {
+          ...state.optionConfirmationsByConversationId,
+          [conversationId]: [...pending].sort(
+            (left, right) => Date.parse(left.createdAt) - Date.parse(right.createdAt),
+          ),
+        },
+        optionConfirmationResultsByMessageId: {
+          ...state.optionConfirmationResultsByMessageId,
+          ...resultEntries,
+        },
+      };
+    }),
   setTaskList: (conversationId, taskList) =>
     set((state) => ({
       taskListByConversationId: {
@@ -347,6 +377,7 @@ export const useAppStore = create<AppState>((set) => ({
       const { [conversationId]: _removedSubagents, ...subagentRunsByConversationId } = state.subagentRunsByConversationId;
       const { [conversationId]: _removedDocumentActivities, ...documentActivitiesByConversationId } =
         state.documentActivitiesByConversationId;
+      const { [conversationId]: _removedTraceNodes, ...traceNodesByConversationId } = state.traceNodesByConversationId;
       const { [conversationId]: _removedApprovals, ...approvalsByConversationId } = state.approvalsByConversationId;
       const { [conversationId]: _removedConfirmations, ...optionConfirmationsByConversationId } =
         state.optionConfirmationsByConversationId;
@@ -365,6 +396,7 @@ export const useAppStore = create<AppState>((set) => ({
         taskListByConversationId,
         subagentRunsByConversationId,
         documentActivitiesByConversationId,
+        traceNodesByConversationId,
         approvalsByConversationId,
         optionConfirmationsByConversationId,
         optionConfirmationResultsByMessageId,
@@ -500,6 +532,19 @@ export const useAppStore = create<AppState>((set) => ({
         },
       };
     }),
+  upsertTraceNode: (node) =>
+    set((state) => {
+      const items = state.traceNodesByConversationId[node.conversationId] ?? [];
+      const next = items.some((item) => item.id === node.id)
+        ? items.map((item) => (item.id === node.id ? node : item))
+        : [...items, node];
+      return {
+        traceNodesByConversationId: {
+          ...state.traceNodesByConversationId,
+          [node.conversationId]: next.sort((left, right) => Date.parse(left.startedAt) - Date.parse(right.startedAt)),
+        },
+      };
+    }),
   applyRunEvent: (event) =>
     set((state) => {
       let nextState: Partial<AppState> = {};
@@ -576,6 +621,20 @@ export const useAppStore = create<AppState>((set) => ({
           ...documentActivitiesByConversationId,
           [event.documentActivity.conversationId]: next.sort(
             (left, right) => Date.parse(left.createdAt) - Date.parse(right.createdAt),
+          ),
+        };
+      }
+
+      if (event.traceNode) {
+        const traceNodesByConversationId = nextState.traceNodesByConversationId ?? state.traceNodesByConversationId;
+        const items = traceNodesByConversationId[event.traceNode.conversationId] ?? [];
+        const next = items.some((item) => item.id === event.traceNode?.id)
+          ? items.map((item) => (item.id === event.traceNode?.id ? event.traceNode! : item))
+          : [...items, event.traceNode];
+        nextState.traceNodesByConversationId = {
+          ...traceNodesByConversationId,
+          [event.traceNode.conversationId]: next.sort(
+            (left, right) => Date.parse(left.startedAt) - Date.parse(right.startedAt),
           ),
         };
       }

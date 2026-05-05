@@ -2,9 +2,11 @@ import { memo, type ClipboardEvent } from "react";
 import { XMarkdown } from "@ant-design/x-markdown";
 import { cn } from "../lib/cn";
 import { normalizeCopiedText } from "../lib/clipboardText";
+import { useAppStore } from "../lib/store";
 import type { Message } from "../lib/types";
 
 export const MessageBubble = memo(function MessageBubble({ message, content }: { message: Message; content?: string }) {
+  const theme = useAppStore((state) => state.theme);
   const displayContent = content ?? message.content;
   const isUser = message.role === "user";
   const isWaiting = message.status === "streaming" && displayContent.length === 0;
@@ -46,9 +48,13 @@ export const MessageBubble = memo(function MessageBubble({ message, content }: {
             <span className="text-destructive">{message.error || "请求失败。"}</span>
           ) : message.role === "assistant" ? (
             <XMarkdown
-              className="assistant-markdown text-[13px]"
+              className={cn("assistant-markdown", theme === "dark" ? "x-markdown-dark" : "x-markdown-light")}
               content={displayContent}
-              streaming={{ hasNextChunk: isAssistantStreaming, tail: false }}
+              streaming={{
+                hasNextChunk: isAssistantStreaming,
+                enableAnimation: isAssistantStreaming,
+                animationConfig: { fadeDuration: 400 },
+              }}
               openLinksInNewTab
             />
           ) : (

@@ -1,14 +1,15 @@
 import * as Tooltip from "@radix-ui/react-tooltip";
-import { Copy, GitBranch, RotateCcw, Undo2 } from "lucide-react";
+import { Activity, Copy, GitBranch, RotateCcw, Undo2 } from "lucide-react";
 import { writeText } from "@tauri-apps/plugin-clipboard-manager";
 import { cn } from "../lib/cn";
 import { normalizeCopiedText } from "../lib/clipboardText";
 import type { Message } from "../lib/types";
 
-type MessageAction = "copy" | "retry" | "rollback" | "branch";
+type MessageAction = "copy" | "trace" | "retry" | "rollback" | "branch";
 
 const ACTION_LABELS: Record<MessageAction, string> = {
   copy: "复制",
+  trace: "复制 trace",
   retry: "重试",
   rollback: "回退",
   branch: "分支",
@@ -16,6 +17,7 @@ const ACTION_LABELS: Record<MessageAction, string> = {
 
 const ACTION_ICONS = {
   copy: Copy,
+  trace: Activity,
   retry: RotateCcw,
   rollback: Undo2,
   branch: GitBranch,
@@ -30,6 +32,7 @@ export function MessageActions({
   onRetry,
   onRollback,
   onBranch,
+  onTrace,
 }: {
   message: Message;
   content?: string;
@@ -39,11 +42,16 @@ export function MessageActions({
   onRetry?: (message: Message) => void | Promise<void>;
   onRollback?: (message: Message) => void | Promise<void>;
   onBranch?: (message: Message) => void | Promise<void>;
+  onTrace?: (message: Message) => void | Promise<void>;
 }) {
   const text = normalizeCopiedText(content ?? message.content);
   const handleAction = async (action: MessageAction) => {
     if (action === "copy") {
       await writeText(text);
+      return;
+    }
+    if (action === "trace") {
+      await onTrace?.(message);
       return;
     }
     if (disabled) return;
@@ -58,7 +66,7 @@ export function MessageActions({
         <Tooltip.Provider delayDuration={180}>
           {actions.map((action) => {
             const Icon = ACTION_ICONS[action];
-            const actionDisabled = action !== "copy" && disabled;
+            const actionDisabled = action !== "copy" && action !== "trace" && disabled;
             return (
               <Tooltip.Root key={action}>
                 <Tooltip.Trigger asChild>

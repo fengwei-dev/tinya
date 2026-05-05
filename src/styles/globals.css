@@ -94,7 +94,6 @@ select {
 
 .assistant-markdown {
   color: inherit;
-  font: inherit;
   min-width: 0;
   max-width: 100%;
   overflow-wrap: anywhere;
@@ -102,6 +101,20 @@ select {
 
 .assistant-markdown.x-markdown {
   background: transparent;
+  --font-size: 13px;
+  --text-color: inherit;
+  --heading-color: hsl(var(--foreground));
+  --primary-color: hsl(var(--accent));
+  --primary-color-hover: hsl(var(--accent));
+  --border-color: hsl(var(--border) / 0.65);
+  --line-color: hsl(var(--border) / 0.45);
+  --light-bg: hsl(var(--background) / 0.62);
+  --dark-bg: hsl(var(--background) / 0.45);
+  --table-head-bg: hsl(var(--muted) / 0.38);
+  --table-body-bg: transparent;
+  --cite-bg: hsl(var(--muted) / 0.45);
+  --cite-hover-bg: hsl(var(--muted) / 0.7);
+  --xmd-tail-color: currentColor;
 }
 
 .assistant-markdown > :first-child {
@@ -112,38 +125,9 @@ select {
   margin-bottom: 0;
 }
 
-.assistant-markdown p,
-.assistant-markdown ul,
-.assistant-markdown ol,
-.assistant-markdown pre,
-.assistant-markdown blockquote,
-.assistant-markdown table {
-  margin: 0 0 0.8rem;
-}
-
-.assistant-markdown li + li {
-  margin-top: 0.3rem;
-}
-
 .assistant-markdown pre {
-  overflow-x: auto;
   max-width: 100%;
-  border: 1px solid hsl(var(--border) / 0.55);
-  border-radius: 0.9rem;
-  background: hsl(var(--background) / 0.65);
-  padding: 0.85rem 1rem;
-}
-
-.assistant-markdown code {
-  border-radius: 0.45rem;
-  background: hsl(var(--background) / 0.58);
-  padding: 0.14rem 0.4rem;
-  font-size: 0.92em;
-}
-
-.assistant-markdown pre code {
-  background: transparent;
-  padding: 0;
+  overflow-x: auto;
 }
 
 .assistant-markdown table {
@@ -162,26 +146,8 @@ select {
   text-decoration: underline;
 }
 
-.xmd-streaming-tail {
-  display: inline-block;
-  width: 0.46em;
-  height: 0.46em;
-  margin-left: 0.18em;
-  transform: translateY(-0.02em);
-  border-radius: 999px;
-  background: hsl(var(--accent) / 0.65);
-  animation: xmd-streaming-tail-pulse 1s ease-in-out infinite;
-}
-
 .animate-title-fade {
   animation: title-fade 360ms ease-out both;
-}
-
-.assistant-markdown blockquote {
-  border-left: 3px solid hsl(var(--accent) / 0.4);
-  margin-left: 0;
-  padding-left: 0.9rem;
-  color: hsl(var(--muted-foreground));
 }
 
 @keyframes title-fade {
@@ -192,15 +158,5 @@ select {
   100% {
     opacity: 1;
     transform: translateY(0);
-  }
-}
-
-@keyframes xmd-streaming-tail-pulse {
-  0%,
-  100% {
-    opacity: 0.35;
-  }
-  50% {
-    opacity: 1;
   }
 }

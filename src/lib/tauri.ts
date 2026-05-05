@@ -16,6 +16,8 @@ import type {
   ProviderConfig,
   ProviderConfigPayload,
   TaskList,
+  TraceNode,
+  TraceSearchResult,
   ToolCall,
   SubagentRun,
 } from "./types";
@@ -65,6 +67,9 @@ export const commands = {
   deleteDocument: (documentId: string) => invoke<void>("document_delete", { documentId }),
   listDocumentActivities: (conversationId: string) =>
     invoke<DocumentActivity[]>("document_activity_list", { conversationId }),
+  listTraceNodes: (conversationId: string) => invoke<TraceNode[]>("trace_node_list", { conversationId }),
+  searchTraceNodes: (query: string, limit: number, offset: number) =>
+    invoke<TraceSearchResult>("trace_node_search", { query, limit, offset }),
   retryMessage: (conversationId: string, messageId: string) =>
     invoke<{ run: ChatRun; userMessage: Message; assistantMessage: Message }>("message_retry", { conversationId, messageId }),
   startRun: (payload: { conversationId: string; content: string; agentId?: string }) =>

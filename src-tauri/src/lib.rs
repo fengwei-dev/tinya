@@ -321,6 +321,43 @@ struct ConversationSnapshot {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+struct TraceNode {
+    id: String,
+    trace_id: String,
+    parent_id: Option<String>,
+    conversation_id: String,
+    run_id: Option<String>,
+    message_id: Option<String>,
+    related_id: Option<String>,
+    node_type: String,
+    label: String,
+    status: String,
+    input_json: Option<Value>,
+    output_json: Option<Value>,
+    error: Option<String>,
+    metadata_json: Option<Value>,
+    started_at: String,
+    finished_at: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct TraceSearchRun {
+    conversation: Conversation,
+    nodes: Vec<TraceNode>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct TraceSearchResult {
+    items: Vec<TraceSearchRun>,
+    total: i64,
+    limit: i64,
+    offset: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 struct DocumentCollection {
     id: String,
     name: String,
@@ -341,6 +378,7 @@ struct LibraryDocument {
     source_path: Option<String>,
     created_at: String,
     updated_at: String,
+    deleted_at: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -350,12 +388,16 @@ struct DocumentActivity {
     run_id: Option<String>,
     conversation_id: Option<String>,
     message_id: Option<String>,
+    source: String,
+    subagent_run_id: Option<String>,
+    subagent_name: Option<String>,
     action: String,
     status: String,
     collection_id: Option<String>,
     collection_name: Option<String>,
     document_id: Option<String>,
     document_title: Option<String>,
+    document_created_at: Option<String>,
     detail: Option<String>,
     error: Option<String>,
     created_at: String,
@@ -379,6 +421,7 @@ struct AppRunEvent {
     document_activity: Option<DocumentActivity>,
     approval: Option<McpToolApprovalEvent>,
     option_confirmation: Option<OptionConfirmationEvent>,
+    trace_node: Option<TraceNode>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -497,6 +540,59 @@ struct RunContextSnapshot {
     conversation_title: String,
     agent_tool_access: String,
     option_confirmation_enabled: bool,
+    orchestration_intent: OrchestrationIntent,
+    recovering_from_max_turns: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PromptMode {
+    Main,
+    Quick,
+    Subagent,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum OrchestrationIntent {
+    Simple,
+    Complex,
+    Quick,
+}
+
+const DEFAULT_AGENT_MAX_TURNS: usize = 20;
+const COMPLEX_AGENT_MAX_TURNS: usize = 40;
+const SUBAGENT_MAX_TURNS: usize = 30;
+
+fn max_turns_for_intent(intent: OrchestrationIntent) -> usize {
+    match intent {
+        OrchestrationIntent::Complex => COMPLEX_AGENT_MAX_TURNS,
+        OrchestrationIntent::Simple | OrchestrationIntent::Quick => DEFAULT_AGENT_MAX_TURNS,
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+enum BuiltinToolPolicy {
+    TaskList,
+    Subagents,
+    Confirmation,
+    DocumentLibrary,
+}
+
+#[derive(Clone)]
+struct PromptContext {
+    mode: PromptMode,
+    tool_access: String,
+    enabled_builtin_tools: HashSet<BuiltinToolPolicy>,
+    enabled_mcp_tools: bool,
+    option_confirmation_enabled: bool,
+    document_write_enabled: bool,
+    orchestration_intent: OrchestrationIntent,
+    recovering_from_max_turns: bool,
+}
+
+struct PromptModule {
+    id: &'static str,
+    priority: u16,
+    content: &'static str,
 }
 
 #[derive(Clone, Default)]
@@ -505,6 +601,9 @@ struct RigHookState {
     current_assistant_has_text: bool,
     current_turn_closed_for_tools: bool,
     needs_followup_message: bool,
+    model_call_sequence: u32,
+    current_model_trace_node_id: Option<String>,
+    current_model_started_at: Option<String>,
     tool_calls_by_internal_id: HashMap<String, ToolCall>,
 }
 
@@ -564,6 +663,9 @@ struct DocumentLibraryRigTool {
     ctx: RunContextSnapshot,
     message_id: String,
     hook_state: Option<Arc<Mutex<RigHookState>>>,
+    source: String,
+    subagent_run_id: Option<String>,
+    subagent_name: Option<String>,
     kind: DocumentToolKind,
 }
 
@@ -724,6 +826,7 @@ struct AppStateInner {
     task_lists_by_conversation_id: HashMap<String, TaskList>,
     subagent_runs_by_conversation_id: HashMap<String, Vec<SubagentRun>>,
     document_activities_by_conversation_id: HashMap<String, Vec<DocumentActivity>>,
+    trace_nodes_by_conversation_id: HashMap<String, Vec<TraceNode>>,
     mcp_servers: Vec<McpServerConfig>,
     mcp_profiles: Vec<McpProfile>,
     mcp_clients: HashMap<String, McpClientEntry>,
@@ -796,14 +899,70 @@ fn preview(input: &str, max_chars: usize) -> String {
 }
 
 fn visible_run_error(error: &str) -> String {
-    if error.contains("MaxTurnError") || error.contains("max turn limit") || error.contains("maximum turn") {
+    if is_max_turn_error(error) {
         format!(
             "已达到本轮最大工具调用轮次，生成已中断。你可以发送“继续”，我会基于当前结果接着处理。\n\n技术细节：{}",
             error
         )
     } else {
-        format!("生成过程中遇到错误，已中断本轮响应。\n\n技术细节：{}", error)
+        format!(
+            "生成过程中遇到错误，已中断本轮响应。\n\n技术细节：{}",
+            error
+        )
     }
+}
+
+fn is_max_turn_error(error: &str) -> bool {
+    error.contains("MaxTurnError")
+        || error.contains("max turn limit")
+        || error.contains("maximum turn")
+}
+
+fn visible_subagent_error(error: &str) -> String {
+    if error.contains("JsonError") && error.contains("ApiResponse") {
+        format!(
+            "Subagent failed: 模型服务返回了非 OpenAI-compatible 的响应格式，客户端无法解析。请检查当前 provider 的 base URL、模型名、API key，或服务端是否返回了错误 JSON。\n\n技术细节：{}",
+            error
+        )
+    } else {
+        format!("Subagent failed: {error}")
+    }
+}
+
+fn is_openai_api_response_parse_error(error: &str) -> bool {
+    error.contains("JsonError") && error.contains("ApiResponse")
+}
+
+fn model_service_error_diagnostics(
+    error: &str,
+    provider: Option<&ProviderConfig>,
+    model_id: Option<&str>,
+) -> Value {
+    let provider_id = provider.map(|item| item.id.clone());
+    let provider_label = provider.map(|item| item.label.clone());
+    let provider_type = provider.map(|item| item.provider_type.clone());
+    let configured_base_url = provider.and_then(|item| item.base_url.clone());
+    let effective_base_url = provider.map(provider_base_url);
+    let category = if is_openai_api_response_parse_error(error) {
+        "openai_compatible_response_parse_error"
+    } else {
+        "model_service_error"
+    };
+    json!({
+        "category": category,
+        "providerId": provider_id,
+        "providerLabel": provider_label,
+        "providerType": provider_type,
+        "configuredBaseUrl": configured_base_url,
+        "effectiveBaseUrl": effective_base_url,
+        "modelId": model_id,
+        "rawClientError": error,
+        "notes": [
+            "The client expected an OpenAI-compatible chat completion response.",
+            "If category is openai_compatible_response_parse_error, the server likely returned an error JSON, HTML, or another non-chat-completion shape.",
+            "Check provider base URL, model id, API key, account balance, and rate limits."
+        ],
+    })
 }
 
 fn write_debug_log(path: &PathBuf, event: &str, payload: Value) {
@@ -830,7 +989,11 @@ fn write_app_debug_log(app: &AppHandle, event: &str, payload: Value) {
 }
 
 fn open_database(path: &PathBuf) -> Result<Connection, String> {
-    Connection::open(path).map_err(|error| format!("Failed to open database: {error}"))
+    let conn =
+        Connection::open(path).map_err(|error| format!("Failed to open database: {error}"))?;
+    conn.execute_batch("PRAGMA foreign_keys = ON;")
+        .map_err(|error| format!("Failed to enable database foreign keys: {error}"))?;
+    Ok(conn)
 }
 
 fn init_database(path: &PathBuf) -> Result<(), String> {
@@ -998,11 +1161,12 @@ fn init_database(path: &PathBuf) -> Result<(), String> {
             source_path TEXT,
             created_at TEXT NOT NULL,
             updated_at TEXT NOT NULL,
+            deleted_at TEXT,
             FOREIGN KEY(collection_id) REFERENCES document_collections(id) ON DELETE CASCADE
         );
 
         CREATE INDEX IF NOT EXISTS idx_documents_collection
-            ON documents(collection_id, updated_at);
+            ON documents(collection_id, created_at);
 
         CREATE TABLE IF NOT EXISTS document_chunks (
             id TEXT PRIMARY KEY,
@@ -1033,12 +1197,16 @@ fn init_database(path: &PathBuf) -> Result<(), String> {
             run_id TEXT,
             conversation_id TEXT,
             message_id TEXT,
+            source TEXT NOT NULL DEFAULT 'main',
+            subagent_run_id TEXT,
+            subagent_name TEXT,
             action TEXT NOT NULL,
             status TEXT NOT NULL,
             collection_id TEXT,
             collection_name TEXT,
             document_id TEXT,
             document_title TEXT,
+            document_created_at TEXT,
             detail TEXT,
             error TEXT,
             created_at TEXT NOT NULL,
@@ -1049,6 +1217,58 @@ fn init_database(path: &PathBuf) -> Result<(), String> {
             ON document_activities(conversation_id, created_at);
         CREATE INDEX IF NOT EXISTS idx_document_activities_run
             ON document_activities(run_id, created_at);
+
+        CREATE TABLE IF NOT EXISTS option_confirmations (
+            id TEXT PRIMARY KEY,
+            run_id TEXT NOT NULL,
+            conversation_id TEXT NOT NULL,
+            message_id TEXT NOT NULL,
+            source TEXT NOT NULL DEFAULT 'main',
+            subagent_run_id TEXT,
+            subagent_name TEXT,
+            question TEXT NOT NULL,
+            options_json TEXT NOT NULL,
+            allow_custom INTEGER NOT NULL,
+            selected_option_id TEXT,
+            label TEXT,
+            custom_value TEXT,
+            cancelled INTEGER,
+            created_at TEXT NOT NULL,
+            resolved_at TEXT
+        );
+
+        CREATE INDEX IF NOT EXISTS idx_option_confirmations_conversation
+            ON option_confirmations(conversation_id, created_at);
+
+        CREATE TABLE IF NOT EXISTS trace_nodes (
+            id TEXT PRIMARY KEY,
+            trace_id TEXT NOT NULL,
+            parent_id TEXT,
+            conversation_id TEXT NOT NULL,
+            run_id TEXT,
+            message_id TEXT,
+            related_id TEXT,
+            node_type TEXT NOT NULL,
+            label TEXT NOT NULL,
+            status TEXT NOT NULL,
+            input_json TEXT,
+            output_json TEXT,
+            error TEXT,
+            metadata_json TEXT,
+            started_at TEXT NOT NULL,
+            finished_at TEXT,
+            FOREIGN KEY(parent_id) REFERENCES trace_nodes(id) ON DELETE CASCADE,
+            FOREIGN KEY(conversation_id) REFERENCES conversations(id) ON DELETE CASCADE,
+            FOREIGN KEY(run_id) REFERENCES runs(id) ON DELETE CASCADE,
+            FOREIGN KEY(message_id) REFERENCES messages(id) ON DELETE CASCADE
+        );
+
+        CREATE INDEX IF NOT EXISTS idx_trace_nodes_conversation
+            ON trace_nodes(conversation_id, started_at);
+        CREATE INDEX IF NOT EXISTS idx_trace_nodes_run
+            ON trace_nodes(run_id, started_at);
+        CREATE INDEX IF NOT EXISTS idx_trace_nodes_message
+            ON trace_nodes(message_id, started_at);
         "#,
     )
     .map_err(|error| format!("Failed to initialize database: {error}"))?;
@@ -1085,6 +1305,59 @@ fn init_database(path: &PathBuf) -> Result<(), String> {
         Ok(_) => {}
         Err(error) if error.to_string().contains("duplicate column name") => {}
         Err(error) => return Err(format!("Failed to migrate messages table: {error}")),
+    }
+    match conn.execute(
+        "ALTER TABLE document_activities ADD COLUMN source TEXT NOT NULL DEFAULT 'main'",
+        [],
+    ) {
+        Ok(_) => {}
+        Err(error) if error.to_string().contains("duplicate column name") => {}
+        Err(error) => {
+            return Err(format!(
+                "Failed to migrate document activities table: {error}"
+            ))
+        }
+    }
+    match conn.execute(
+        "ALTER TABLE document_activities ADD COLUMN subagent_run_id TEXT",
+        [],
+    ) {
+        Ok(_) => {}
+        Err(error) if error.to_string().contains("duplicate column name") => {}
+        Err(error) => {
+            return Err(format!(
+                "Failed to migrate document activities table: {error}"
+            ))
+        }
+    }
+    match conn.execute(
+        "ALTER TABLE document_activities ADD COLUMN subagent_name TEXT",
+        [],
+    ) {
+        Ok(_) => {}
+        Err(error) if error.to_string().contains("duplicate column name") => {}
+        Err(error) => {
+            return Err(format!(
+                "Failed to migrate document activities table: {error}"
+            ))
+        }
+    }
+    match conn.execute("ALTER TABLE documents ADD COLUMN deleted_at TEXT", []) {
+        Ok(_) => {}
+        Err(error) if error.to_string().contains("duplicate column name") => {}
+        Err(error) => return Err(format!("Failed to migrate documents table: {error}")),
+    }
+    match conn.execute(
+        "ALTER TABLE document_activities ADD COLUMN document_created_at TEXT",
+        [],
+    ) {
+        Ok(_) => {}
+        Err(error) if error.to_string().contains("duplicate column name") => {}
+        Err(error) => {
+            return Err(format!(
+                "Failed to migrate document activities table: {error}"
+            ))
+        }
     }
     Ok(())
 }
@@ -1304,6 +1577,7 @@ fn row_to_library_document(row: &rusqlite::Row<'_>) -> rusqlite::Result<LibraryD
         source_path: row.get("source_path")?,
         created_at: row.get("created_at")?,
         updated_at: row.get("updated_at")?,
+        deleted_at: row.get("deleted_at")?,
     })
 }
 
@@ -1313,12 +1587,16 @@ fn row_to_document_activity(row: &rusqlite::Row<'_>) -> rusqlite::Result<Documen
         run_id: row.get("run_id")?,
         conversation_id: row.get("conversation_id")?,
         message_id: row.get("message_id")?,
+        source: row.get("source")?,
+        subagent_run_id: row.get("subagent_run_id")?,
+        subagent_name: row.get("subagent_name")?,
         action: row.get("action")?,
         status: row.get("status")?,
         collection_id: row.get("collection_id")?,
         collection_name: row.get("collection_name")?,
         document_id: row.get("document_id")?,
         document_title: row.get("document_title")?,
+        document_created_at: row.get("document_created_at")?,
         detail: row.get("detail")?,
         error: row.get("error")?,
         created_at: row.get("created_at")?,
@@ -1326,13 +1604,75 @@ fn row_to_document_activity(row: &rusqlite::Row<'_>) -> rusqlite::Result<Documen
     })
 }
 
+fn row_to_option_confirmation(
+    row: &rusqlite::Row<'_>,
+) -> rusqlite::Result<OptionConfirmationEvent> {
+    let options_json: String = row.get("options_json")?;
+    let options = serde_json::from_str(&options_json).unwrap_or_default();
+    let cancelled: Option<i64> = row.get("cancelled")?;
+    Ok(OptionConfirmationEvent {
+        confirmation_id: row.get("id")?,
+        run_id: row.get("run_id")?,
+        conversation_id: row.get("conversation_id")?,
+        message_id: row.get("message_id")?,
+        source: row.get("source")?,
+        subagent_run_id: row.get("subagent_run_id")?,
+        subagent_name: row.get("subagent_name")?,
+        question: row.get("question")?,
+        options,
+        allow_custom: row.get::<_, i64>("allow_custom")? != 0,
+        created_at: row.get("created_at")?,
+        selected_option_id: row.get("selected_option_id")?,
+        label: row.get("label")?,
+        custom_value: row.get("custom_value")?,
+        cancelled: cancelled.map(|value| value != 0),
+        resolved_at: row.get("resolved_at")?,
+    })
+}
+
+fn parse_optional_json(value: Option<String>) -> Option<Value> {
+    value.and_then(|text| serde_json::from_str(&text).ok())
+}
+
+fn row_to_trace_node(row: &rusqlite::Row<'_>) -> rusqlite::Result<TraceNode> {
+    Ok(TraceNode {
+        id: row.get("id")?,
+        trace_id: row.get("trace_id")?,
+        parent_id: row.get("parent_id")?,
+        conversation_id: row.get("conversation_id")?,
+        run_id: row.get("run_id")?,
+        message_id: row.get("message_id")?,
+        related_id: row.get("related_id")?,
+        node_type: row.get("node_type")?,
+        label: row.get("label")?,
+        status: row.get("status")?,
+        input_json: parse_optional_json(row.get("input_json")?),
+        output_json: parse_optional_json(row.get("output_json")?),
+        error: row.get("error")?,
+        metadata_json: parse_optional_json(row.get("metadata_json")?),
+        started_at: row.get("started_at")?,
+        finished_at: row.get("finished_at")?,
+    })
+}
+
 fn insert_conversation_db(path: &PathBuf, conversation: &Conversation) -> Result<(), String> {
     let conn = open_database(path)?;
     conn.execute(
         r#"
-        INSERT OR REPLACE INTO conversations
+        INSERT INTO conversations
         (id, title, created_at, updated_at, system_prompt, provider_id, model_id, temperature, top_p, max_tokens, mcp_profile_id, quick_panel_mcp_enabled)
         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)
+        ON CONFLICT(id) DO UPDATE SET
+            title = excluded.title,
+            updated_at = excluded.updated_at,
+            system_prompt = excluded.system_prompt,
+            provider_id = excluded.provider_id,
+            model_id = excluded.model_id,
+            temperature = excluded.temperature,
+            top_p = excluded.top_p,
+            max_tokens = excluded.max_tokens,
+            mcp_profile_id = excluded.mcp_profile_id,
+            quick_panel_mcp_enabled = excluded.quick_panel_mcp_enabled
         "#,
         params![
             conversation.id,
@@ -1358,13 +1698,27 @@ fn insert_message_db(path: &PathBuf, message: &Message) -> Result<(), String> {
     let timestamp = now();
     conn.execute(
         r#"
-        INSERT OR REPLACE INTO messages
+        INSERT INTO messages
         (id, conversation_id, run_id, sequence, role, content, status, provider_id, model_id, token_usage, error, turn_boundary, tool_intro, created_at, updated_at)
         VALUES (
             ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13,
             COALESCE((SELECT created_at FROM messages WHERE id = ?1), ?14),
             ?14
         )
+        ON CONFLICT(id) DO UPDATE SET
+            conversation_id = excluded.conversation_id,
+            run_id = excluded.run_id,
+            sequence = excluded.sequence,
+            role = excluded.role,
+            content = excluded.content,
+            status = excluded.status,
+            provider_id = excluded.provider_id,
+            model_id = excluded.model_id,
+            token_usage = excluded.token_usage,
+            error = excluded.error,
+            turn_boundary = excluded.turn_boundary,
+            tool_intro = excluded.tool_intro,
+            updated_at = excluded.updated_at
         "#,
         params![
             message.id,
@@ -1391,9 +1745,16 @@ fn insert_run_db(path: &PathBuf, run: &ChatRun) -> Result<(), String> {
     let conn = open_database(path)?;
     conn.execute(
         r#"
-        INSERT OR REPLACE INTO runs
+        INSERT INTO runs
         (id, conversation_id, status, current_assistant_message_id, created_at, updated_at, cancelled_at, error)
         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+        ON CONFLICT(id) DO UPDATE SET
+            conversation_id = excluded.conversation_id,
+            status = excluded.status,
+            current_assistant_message_id = excluded.current_assistant_message_id,
+            updated_at = excluded.updated_at,
+            cancelled_at = excluded.cancelled_at,
+            error = excluded.error
         "#,
         params![
             run.id,
@@ -1786,7 +2147,10 @@ fn index_document_chunks_tx(
     .map_err(|error| format!("Failed to clear document index: {error}"))?;
 
     let created_at = now();
-    for (index, (heading, content)) in split_document_chunks(&document.content).into_iter().enumerate() {
+    for (index, (heading, content)) in split_document_chunks(&document.content)
+        .into_iter()
+        .enumerate()
+    {
         let chunk_id = id("doc_chunk");
         tx.execute(
             r#"
@@ -1910,6 +2274,11 @@ fn save_library_document_db(
         return Err("Document content is required.".into());
     }
     let timestamp = now();
+    let existing = if let Some(document_id) = payload.id.as_deref() {
+        load_document_db(path, document_id)?
+    } else {
+        None
+    };
     let document = LibraryDocument {
         id: payload.id.unwrap_or_else(|| id("doc")),
         collection_id: collection.id,
@@ -1922,8 +2291,12 @@ fn save_library_document_db(
             .or_else(|| Some(document_summary(&content))),
         source_type: source_type.into(),
         source_path,
-        created_at: timestamp.clone(),
+        created_at: existing
+            .as_ref()
+            .map(|document| document.created_at.clone())
+            .unwrap_or_else(|| timestamp.clone()),
         updated_at: timestamp,
+        deleted_at: None,
     };
     let mut conn = open_database(path)?;
     let tx = conn
@@ -1932,8 +2305,8 @@ fn save_library_document_db(
     tx.execute(
         r#"
         INSERT INTO documents
-        (id, collection_id, title, content, summary, source_type, source_path, created_at, updated_at)
-        VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
+        (id, collection_id, title, content, summary, source_type, source_path, created_at, updated_at, deleted_at)
+        VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
         ON CONFLICT(id) DO UPDATE SET
             collection_id = excluded.collection_id,
             title = excluded.title,
@@ -1941,7 +2314,8 @@ fn save_library_document_db(
             summary = excluded.summary,
             source_type = excluded.source_type,
             source_path = excluded.source_path,
-            updated_at = excluded.updated_at
+            updated_at = excluded.updated_at,
+            deleted_at = NULL
         "#,
         params![
             document.id,
@@ -1953,6 +2327,7 @@ fn save_library_document_db(
             document.source_path,
             document.created_at,
             document.updated_at,
+            document.deleted_at,
         ],
     )
     .map_err(|error| format!("Failed to save document: {error}"))?;
@@ -1965,7 +2340,9 @@ fn save_library_document_db(
 fn list_documents_db(path: &PathBuf, collection_id: &str) -> Result<Vec<LibraryDocument>, String> {
     let conn = open_database(path)?;
     let mut stmt = conn
-        .prepare("SELECT * FROM documents WHERE collection_id = ?1 ORDER BY updated_at DESC, title ASC")
+        .prepare(
+            "SELECT * FROM documents WHERE collection_id = ?1 AND deleted_at IS NULL ORDER BY created_at ASC, title ASC",
+        )
         .map_err(|error| format!("Failed to prepare document query: {error}"))?;
     let rows = stmt
         .query_map(params![collection_id], row_to_library_document)
@@ -1985,19 +2362,21 @@ fn load_document_db(path: &PathBuf, document_id: &str) -> Result<Option<LibraryD
     .map_err(|error| format!("Failed to load document: {error}"))
 }
 
-fn delete_document_db(path: &PathBuf, document_id: &str) -> Result<Option<LibraryDocument>, String> {
+fn delete_document_db(
+    path: &PathBuf,
+    document_id: &str,
+) -> Result<Option<LibraryDocument>, String> {
     let document = load_document_db(path, document_id)?;
     let Some(document) = document else {
         return Ok(None);
     };
+    let timestamp = now();
     let conn = open_database(path)?;
     conn.execute(
-        "DELETE FROM document_chunks_fts WHERE document_id = ?1",
-        params![document_id],
+        "UPDATE documents SET deleted_at = ?2, updated_at = ?2 WHERE id = ?1",
+        params![document_id, timestamp],
     )
-    .map_err(|error| format!("Failed to delete document index: {error}"))?;
-    conn.execute("DELETE FROM documents WHERE id = ?1", params![document_id])
-        .map_err(|error| format!("Failed to delete document: {error}"))?;
+    .map_err(|error| format!("Failed to delete document: {error}"))?;
     Ok(Some(document))
 }
 
@@ -2006,21 +2385,26 @@ fn save_document_activity_db(path: &PathBuf, activity: &DocumentActivity) -> Res
     conn.execute(
         r#"
         INSERT OR REPLACE INTO document_activities
-        (id, run_id, conversation_id, message_id, action, status, collection_id, collection_name,
-         document_id, document_title, detail, error, created_at, updated_at)
-        VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)
+        (id, run_id, conversation_id, message_id, source, subagent_run_id, subagent_name,
+         action, status, collection_id, collection_name, document_id, document_title,
+         document_created_at, detail, error, created_at, updated_at)
+        VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18)
         "#,
         params![
             activity.id,
             activity.run_id,
             activity.conversation_id,
             activity.message_id,
+            activity.source,
+            activity.subagent_run_id,
+            activity.subagent_name,
             activity.action,
             activity.status,
             activity.collection_id,
             activity.collection_name,
             activity.document_id,
             activity.document_title,
+            activity.document_created_at,
             activity.detail,
             activity.error,
             activity.created_at,
@@ -2037,13 +2421,358 @@ fn list_document_activities_db(
 ) -> Result<Vec<DocumentActivity>, String> {
     let conn = open_database(path)?;
     let mut stmt = conn
-        .prepare("SELECT * FROM document_activities WHERE conversation_id = ?1 ORDER BY created_at ASC")
+        .prepare(
+            "SELECT * FROM document_activities WHERE conversation_id = ?1 ORDER BY created_at ASC",
+        )
         .map_err(|error| format!("Failed to prepare document activity query: {error}"))?;
     let rows = stmt
         .query_map(params![conversation_id], row_to_document_activity)
         .map_err(|error| format!("Failed to query document activities: {error}"))?;
     rows.collect::<Result<Vec<_>, _>>()
         .map_err(|error| format!("Failed to read document activities: {error}"))
+}
+
+fn save_option_confirmation_db(
+    path: &PathBuf,
+    confirmation: &OptionConfirmationEvent,
+) -> Result<(), String> {
+    let conn = open_database(path)?;
+    let options_json = serde_json::to_string(&confirmation.options)
+        .map_err(|error| format!("Failed to encode option confirmation choices: {error}"))?;
+    conn.execute(
+        r#"
+        INSERT OR REPLACE INTO option_confirmations
+        (id, run_id, conversation_id, message_id, source, subagent_run_id, subagent_name,
+         question, options_json, allow_custom, selected_option_id, label, custom_value,
+         cancelled, created_at, resolved_at)
+        VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)
+        "#,
+        params![
+            confirmation.confirmation_id,
+            confirmation.run_id,
+            confirmation.conversation_id,
+            confirmation.message_id,
+            confirmation.source,
+            confirmation.subagent_run_id,
+            confirmation.subagent_name,
+            confirmation.question,
+            options_json,
+            if confirmation.allow_custom {
+                1_i64
+            } else {
+                0_i64
+            },
+            confirmation.selected_option_id,
+            confirmation.label,
+            confirmation.custom_value,
+            confirmation
+                .cancelled
+                .map(|value| if value { 1_i64 } else { 0_i64 }),
+            confirmation.created_at,
+            confirmation.resolved_at,
+        ],
+    )
+    .map_err(|error| format!("Failed to save option confirmation: {error}"))?;
+    Ok(())
+}
+
+const TRACE_STRING_LIMIT: usize = 12_000;
+
+fn truncate_trace_value(value: Value) -> Value {
+    match value {
+        Value::String(text) => {
+            let original_length = text.chars().count();
+            if original_length > TRACE_STRING_LIMIT {
+                json!({
+                    "truncated": true,
+                    "originalLength": original_length,
+                    "preview": text.chars().take(TRACE_STRING_LIMIT).collect::<String>(),
+                })
+            } else {
+                Value::String(text)
+            }
+        }
+        Value::Array(items) => Value::Array(items.into_iter().map(truncate_trace_value).collect()),
+        Value::Object(map) => Value::Object(
+            map.into_iter()
+                .map(|(key, value)| (key, truncate_trace_value(value)))
+                .collect(),
+        ),
+        other => other,
+    }
+}
+
+fn encode_trace_json(value: &Option<Value>) -> Result<Option<String>, String> {
+    value
+        .as_ref()
+        .map(|value| {
+            serde_json::to_string(&truncate_trace_value(value.clone()))
+                .map_err(|error| format!("Failed to encode trace JSON: {error}"))
+        })
+        .transpose()
+}
+
+fn insert_trace_node_db(path: &PathBuf, node: &TraceNode) -> Result<(), String> {
+    if path.as_os_str().is_empty() {
+        return Ok(());
+    }
+    let conn = open_database(path)?;
+    conn.execute(
+        r#"
+        INSERT INTO trace_nodes
+        (id, trace_id, parent_id, conversation_id, run_id, message_id, related_id, node_type, label,
+         status, input_json, output_json, error, metadata_json, started_at, finished_at)
+        VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)
+        ON CONFLICT(id) DO UPDATE SET
+            trace_id = excluded.trace_id,
+            parent_id = excluded.parent_id,
+            conversation_id = excluded.conversation_id,
+            run_id = excluded.run_id,
+            message_id = excluded.message_id,
+            related_id = excluded.related_id,
+            node_type = excluded.node_type,
+            label = excluded.label,
+            status = excluded.status,
+            input_json = excluded.input_json,
+            output_json = excluded.output_json,
+            error = excluded.error,
+            metadata_json = excluded.metadata_json,
+            started_at = excluded.started_at,
+            finished_at = excluded.finished_at
+        "#,
+        params![
+            node.id,
+            node.trace_id,
+            node.parent_id,
+            node.conversation_id,
+            node.run_id,
+            node.message_id,
+            node.related_id,
+            node.node_type,
+            node.label,
+            node.status,
+            encode_trace_json(&node.input_json)?,
+            encode_trace_json(&node.output_json)?,
+            node.error,
+            encode_trace_json(&node.metadata_json)?,
+            node.started_at,
+            node.finished_at,
+        ],
+    )
+    .map_err(|error| format!("Failed to save trace node: {error}"))?;
+    Ok(())
+}
+
+fn log_trace_write_error(app: &AppHandle, node: &TraceNode, error: String) {
+    write_app_debug_log(
+        app,
+        "trace_node.save_error",
+        json!({
+            "traceNodeId": &node.id,
+            "traceId": &node.trace_id,
+            "conversationId": &node.conversation_id,
+            "runId": &node.run_id,
+            "messageId": &node.message_id,
+            "parentId": &node.parent_id,
+            "nodeType": &node.node_type,
+            "error": error,
+        }),
+    );
+}
+
+fn list_trace_nodes_db(path: &PathBuf, conversation_id: &str) -> Result<Vec<TraceNode>, String> {
+    let conn = open_database(path)?;
+    let mut stmt = conn
+        .prepare("SELECT * FROM trace_nodes WHERE conversation_id = ?1 ORDER BY started_at ASC")
+        .map_err(|error| format!("Failed to prepare trace query: {error}"))?;
+    let rows = stmt
+        .query_map(params![conversation_id], row_to_trace_node)
+        .map_err(|error| format!("Failed to query trace nodes: {error}"))?;
+    rows.collect::<Result<Vec<_>, _>>()
+        .map_err(|error| format!("Failed to read trace nodes: {error}"))
+}
+
+fn search_trace_nodes_db(
+    path: &PathBuf,
+    query: &str,
+    limit: i64,
+    offset: i64,
+) -> Result<TraceSearchResult, String> {
+    let conn = open_database(path)?;
+    let limit = limit.clamp(1, 100);
+    let offset = offset.max(0);
+    let needle = query.trim().to_lowercase();
+    let pattern = format!("%{}%", needle.replace('%', "\\%").replace('_', "\\_"));
+    let count_sql = r#"
+        SELECT COUNT(*) FROM (
+            SELECT tn.run_id
+            FROM trace_nodes tn
+            JOIN conversations c ON c.id = tn.conversation_id
+            WHERE tn.run_id IS NOT NULL
+              AND (
+                ?1 = ''
+                OR lower(tn.id) LIKE ?1 ESCAPE '\'
+                OR lower(tn.trace_id) LIKE ?1 ESCAPE '\'
+                OR lower(COALESCE(tn.run_id, '')) LIKE ?1 ESCAPE '\'
+                OR lower(COALESCE(tn.message_id, '')) LIKE ?1 ESCAPE '\'
+                OR lower(COALESCE(tn.related_id, '')) LIKE ?1 ESCAPE '\'
+                OR lower(tn.label) LIKE ?1 ESCAPE '\'
+                OR lower(c.title) LIKE ?1 ESCAPE '\'
+                OR EXISTS (
+                    SELECT 1 FROM messages m
+                    WHERE m.conversation_id = tn.conversation_id
+                      AND lower(m.content) LIKE ?1 ESCAPE '\'
+                )
+              )
+            GROUP BY tn.run_id
+        )
+    "#;
+    let total = conn
+        .query_row(count_sql, params![pattern], |row| row.get::<_, i64>(0))
+        .map_err(|error| format!("Failed to count trace search results: {error}"))?;
+
+    let run_sql = r#"
+        SELECT tn.run_id, tn.conversation_id, MAX(tn.started_at) AS latest
+        FROM trace_nodes tn
+        JOIN conversations c ON c.id = tn.conversation_id
+        WHERE tn.run_id IS NOT NULL
+          AND (
+            ?1 = ''
+            OR lower(tn.id) LIKE ?1 ESCAPE '\'
+            OR lower(tn.trace_id) LIKE ?1 ESCAPE '\'
+            OR lower(COALESCE(tn.run_id, '')) LIKE ?1 ESCAPE '\'
+            OR lower(COALESCE(tn.message_id, '')) LIKE ?1 ESCAPE '\'
+            OR lower(COALESCE(tn.related_id, '')) LIKE ?1 ESCAPE '\'
+            OR lower(tn.label) LIKE ?1 ESCAPE '\'
+            OR lower(c.title) LIKE ?1 ESCAPE '\'
+            OR EXISTS (
+                SELECT 1 FROM messages m
+                WHERE m.conversation_id = tn.conversation_id
+                  AND lower(m.content) LIKE ?1 ESCAPE '\'
+            )
+          )
+        GROUP BY tn.run_id, tn.conversation_id
+        ORDER BY latest DESC
+        LIMIT ?2 OFFSET ?3
+    "#;
+    let mut stmt = conn
+        .prepare(run_sql)
+        .map_err(|error| format!("Failed to prepare trace search query: {error}"))?;
+    let run_rows = stmt
+        .query_map(params![pattern, limit, offset], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+        })
+        .map_err(|error| format!("Failed to query trace search runs: {error}"))?;
+    let runs = run_rows
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|error| format!("Failed to read trace search runs: {error}"))?;
+
+    let mut items = Vec::new();
+    for (run_id, conversation_id) in runs {
+        let conversation = conn
+            .query_row(
+                "SELECT * FROM conversations WHERE id = ?1",
+                params![conversation_id],
+                row_to_conversation,
+            )
+            .map_err(|error| format!("Failed to read trace conversation: {error}"))?;
+        let mut node_stmt = conn
+            .prepare("SELECT * FROM trace_nodes WHERE run_id = ?1 ORDER BY started_at ASC")
+            .map_err(|error| format!("Failed to prepare trace nodes query: {error}"))?;
+        let node_rows = node_stmt
+            .query_map(params![run_id], row_to_trace_node)
+            .map_err(|error| format!("Failed to query trace nodes: {error}"))?;
+        let nodes = node_rows
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|error| format!("Failed to read trace nodes: {error}"))?;
+        items.push(TraceSearchRun {
+            conversation,
+            nodes,
+        });
+    }
+
+    Ok(TraceSearchResult {
+        items,
+        total,
+        limit,
+        offset,
+    })
+}
+
+fn list_option_confirmations_db(
+    path: &PathBuf,
+    conversation_id: &str,
+) -> Result<Vec<OptionConfirmationEvent>, String> {
+    let conn = open_database(path)?;
+    let mut stmt = conn
+        .prepare(
+            "SELECT * FROM option_confirmations WHERE conversation_id = ?1 ORDER BY created_at ASC",
+        )
+        .map_err(|error| format!("Failed to prepare option confirmation query: {error}"))?;
+    let rows = stmt
+        .query_map(params![conversation_id], row_to_option_confirmation)
+        .map_err(|error| format!("Failed to query option confirmations: {error}"))?;
+    rows.collect::<Result<Vec<_>, _>>()
+        .map_err(|error| format!("Failed to read option confirmations: {error}"))
+}
+
+fn cancel_unresolved_option_confirmations_db(path: &PathBuf) -> Result<(), String> {
+    let timestamp = now();
+    let conn = open_database(path)?;
+    conn.execute(
+        "UPDATE option_confirmations SET cancelled = 1, resolved_at = ?1 WHERE resolved_at IS NULL",
+        params![timestamp],
+    )
+    .map_err(|error| format!("Failed to cancel interrupted option confirmations: {error}"))?;
+    Ok(())
+}
+
+fn active_document_collection_ids_db(
+    path: &PathBuf,
+    conversation_id: &str,
+) -> Result<HashSet<String>, String> {
+    let conn = open_database(path)?;
+    let mut stmt = conn
+        .prepare(
+            "SELECT DISTINCT collection_id FROM document_activities WHERE conversation_id = ?1 AND collection_id IS NOT NULL ORDER BY created_at ASC",
+        )
+        .map_err(|error| format!("Failed to prepare active document scope query: {error}"))?;
+    let rows = stmt
+        .query_map(params![conversation_id], |row| row.get::<_, String>(0))
+        .map_err(|error| format!("Failed to query active document scope: {error}"))?;
+    rows.collect::<Result<HashSet<_>, _>>()
+        .map_err(|error| format!("Failed to read active document scope: {error}"))
+}
+
+fn scoped_document_collection_ids(
+    active_scope: &HashSet<String>,
+    requested: Option<Vec<String>>,
+) -> (Option<Vec<String>>, bool) {
+    if active_scope.is_empty() {
+        return (requested, false);
+    }
+    let scoped = match requested {
+        Some(ids) if !ids.is_empty() => ids
+            .into_iter()
+            .filter(|collection_id| active_scope.contains(collection_id))
+            .collect::<Vec<_>>(),
+        _ => active_scope.iter().cloned().collect::<Vec<_>>(),
+    };
+    (Some(scoped), true)
+}
+
+fn collection_allowed_by_scope(active_scope: &HashSet<String>, collection_id: &str) -> bool {
+    active_scope.is_empty() || active_scope.contains(collection_id)
+}
+
+fn document_scope_blocked_response(collection_id: &str) -> String {
+    json!({
+        "blocked": true,
+        "reason": "outside_active_document_scope",
+        "collectionId": collection_id,
+        "message": "This conversation already has active document collections. Use documents in the active collection scope, or create/select the intended collection before reading or writing unrelated library documents."
+    })
+    .to_string()
 }
 
 fn fts_query(value: &str) -> String {
@@ -2071,6 +2800,7 @@ fn search_documents_db(path: &PathBuf, input: DocumentSearchInput) -> Result<Val
         JOIN documents d ON d.id = f.document_id
         JOIN document_collections c ON c.id = f.collection_id
         WHERE document_chunks_fts MATCH ?1
+          AND d.deleted_at IS NULL
         ORDER BY score ASC
         LIMIT ?2
         "#;
@@ -2081,7 +2811,11 @@ fn search_documents_db(path: &PathBuf, input: DocumentSearchInput) -> Result<Val
         .cloned()
         .into_iter()
         .collect::<HashSet<_>>();
-    let fetch_limit = if collection_filter.is_empty() { limit } else { limit * 4 };
+    let fetch_limit = if collection_filter.is_empty() {
+        limit
+    } else {
+        limit * 4
+    };
     let mut stmt = conn
         .prepare(sql)
         .map_err(|error| format!("Failed to prepare document search: {error}"))?;
@@ -2102,7 +2836,8 @@ fn search_documents_db(path: &PathBuf, input: DocumentSearchInput) -> Result<Val
         })
         .map_err(|error| format!("Failed to search documents: {error}"))?;
     for row in rows {
-        let (collection_id, value) = row.map_err(|error| format!("Failed to read search result: {error}"))?;
+        let (collection_id, value) =
+            row.map_err(|error| format!("Failed to read search result: {error}"))?;
         if collection_filter.is_empty() || collection_filter.contains(&collection_id) {
             results.push(value);
         }
@@ -2124,6 +2859,9 @@ fn search_documents_db(path: &PathBuf, input: DocumentSearchInput) -> Result<Val
 fn read_document_for_llm_db(path: &PathBuf, input: DocumentReadInput) -> Result<Value, String> {
     let document = load_document_db(path, &input.document_id)?
         .ok_or_else(|| "Document not found.".to_string())?;
+    if document.deleted_at.is_some() {
+        return Err("Document has been deleted.".into());
+    }
     let mode = input.mode.unwrap_or_else(|| "summary".into());
     let max_chars = input.max_chars.unwrap_or(2400).clamp(200, 12000);
     if mode == "full" {
@@ -2184,10 +2922,11 @@ fn list_document_summaries_db(
     let mut stmt = conn
         .prepare(
             r#"
-            SELECT d.id, d.collection_id, c.name, d.title, d.summary, length(d.content), d.updated_at
+            SELECT d.id, d.collection_id, c.name, d.title, d.summary, length(d.content), d.created_at
             FROM documents d
             JOIN document_collections c ON c.id = d.collection_id
-            ORDER BY d.updated_at DESC
+            WHERE d.deleted_at IS NULL
+            ORDER BY d.created_at ASC
             LIMIT ?1
             "#,
         )
@@ -2208,14 +2947,15 @@ fn list_document_summaries_db(
                     "title": row.get::<_, String>(3)?,
                     "summary": row.get::<_, Option<String>>(4)?,
                     "contentChars": row.get::<_, i64>(5)?,
-                    "updatedAt": row.get::<_, String>(6)?,
+                    "createdAt": row.get::<_, String>(6)?,
                 }),
             ))
         })
         .map_err(|error| format!("Failed to query document summaries: {error}"))?;
     let mut items = Vec::new();
     for row in rows {
-        let (collection_id, item) = row.map_err(|error| format!("Failed to read document summary: {error}"))?;
+        let (collection_id, item) =
+            row.map_err(|error| format!("Failed to read document summary: {error}"))?;
         if filter.is_empty() || filter.contains(&collection_id) {
             items.push(item);
         }
@@ -2250,7 +2990,10 @@ fn has_active_run_db(path: &PathBuf, conversation_id: &str) -> Result<bool, Stri
     Ok(count > 0)
 }
 
-fn messages_for_history_action(messages: &[Message], message_id: &str) -> Result<Vec<Message>, String> {
+fn messages_for_history_action(
+    messages: &[Message],
+    message_id: &str,
+) -> Result<Vec<Message>, String> {
     let target = messages
         .iter()
         .find(|message| message.id == message_id)
@@ -2280,8 +3023,10 @@ fn filter_artifacts_for_messages(
     Option<TaskList>,
     Vec<SubagentRun>,
 ) {
-    let retained_message_ids: HashSet<String> =
-        retained_messages.iter().map(|message| message.id.clone()).collect();
+    let retained_message_ids: HashSet<String> = retained_messages
+        .iter()
+        .map(|message| message.id.clone())
+        .collect();
     let retained_run_ids: HashSet<String> = retained_messages
         .iter()
         .filter_map(|message| message.run_id.clone())
@@ -2317,21 +3062,46 @@ fn delete_conversation_artifacts_db(path: &PathBuf, conversation_id: &str) -> Re
         return Ok(());
     }
     let conn = open_database(path)?;
-    conn.execute("DELETE FROM task_items WHERE conversation_id = ?1", params![conversation_id])
-        .map_err(|error| format!("Failed to delete task items: {error}"))?;
-    conn.execute("DELETE FROM task_lists WHERE conversation_id = ?1", params![conversation_id])
-        .map_err(|error| format!("Failed to delete task lists: {error}"))?;
-    conn.execute("DELETE FROM tool_calls WHERE conversation_id = ?1", params![conversation_id])
-        .map_err(|error| format!("Failed to delete tool calls: {error}"))?;
+    conn.execute(
+        "DELETE FROM trace_nodes WHERE conversation_id = ?1",
+        params![conversation_id],
+    )
+    .map_err(|error| format!("Failed to delete trace nodes: {error}"))?;
+    conn.execute(
+        "DELETE FROM task_items WHERE conversation_id = ?1",
+        params![conversation_id],
+    )
+    .map_err(|error| format!("Failed to delete task items: {error}"))?;
+    conn.execute(
+        "DELETE FROM task_lists WHERE conversation_id = ?1",
+        params![conversation_id],
+    )
+    .map_err(|error| format!("Failed to delete task lists: {error}"))?;
+    conn.execute(
+        "DELETE FROM tool_calls WHERE conversation_id = ?1",
+        params![conversation_id],
+    )
+    .map_err(|error| format!("Failed to delete tool calls: {error}"))?;
     conn.execute(
         "DELETE FROM subagent_runs WHERE conversation_id = ?1",
         params![conversation_id],
     )
     .map_err(|error| format!("Failed to delete subagent runs: {error}"))?;
-    conn.execute("DELETE FROM runs WHERE conversation_id = ?1", params![conversation_id])
-        .map_err(|error| format!("Failed to delete runs: {error}"))?;
-    conn.execute("DELETE FROM messages WHERE conversation_id = ?1", params![conversation_id])
-        .map_err(|error| format!("Failed to delete messages: {error}"))?;
+    conn.execute(
+        "DELETE FROM option_confirmations WHERE conversation_id = ?1",
+        params![conversation_id],
+    )
+    .map_err(|error| format!("Failed to delete option confirmations: {error}"))?;
+    conn.execute(
+        "DELETE FROM runs WHERE conversation_id = ?1",
+        params![conversation_id],
+    )
+    .map_err(|error| format!("Failed to delete runs: {error}"))?;
+    conn.execute(
+        "DELETE FROM messages WHERE conversation_id = ?1",
+        params![conversation_id],
+    )
+    .map_err(|error| format!("Failed to delete messages: {error}"))?;
     Ok(())
 }
 
@@ -2376,6 +3146,14 @@ fn get_run_db(path: &PathBuf, run_id: &str) -> Result<Option<ChatRun>, String> {
     )
     .optional()
     .map_err(|error| format!("Failed to query run: {error}"))
+}
+
+fn latest_run_was_max_turn_interruption(runs: impl IntoIterator<Item = ChatRun>) -> bool {
+    runs.into_iter()
+        .filter(|run| run.status == "error")
+        .max_by(|left, right| left.created_at.cmp(&right.created_at))
+        .and_then(|run| run.error)
+        .is_some_and(|error| is_max_turn_error(&error))
 }
 
 fn mark_interrupted_runs_db(path: &PathBuf) -> Result<(), String> {
@@ -2500,6 +3278,7 @@ fn seed_state() -> AppState {
         mcp_tool_approvals: HashMap::new(),
         option_confirmations_by_conversation_id: HashMap::new(),
         option_confirmation_senders: HashMap::new(),
+        trace_nodes_by_conversation_id: HashMap::new(),
         active_runs: HashMap::new(),
         db_path: PathBuf::new(),
         log_path: PathBuf::new(),
@@ -2548,11 +3327,267 @@ fn exposed_tool_name(server_id: &str, tool_name: &str) -> String {
     )
 }
 
-fn tool_use_system_prompt(user_system_prompt: Option<String>) -> String {
-    let tool_instruction = "When you need to use tools, first write a short sentence describing what you are about to do and why. Then request the tool call. After the tool result is returned, continue with the final answer. Do not silently call tools while showing no assistant text.\n\nUse update_task_list only for your own multi-step agent execution work: implementation plans, investigation checklists, progress tracking, or task breakdowns that you will actively execute or update across the conversation. If you will use it, call update_task_list as early as possible, before delegating subagents or doing substantial work, so the plan appears at the start of the run. Do not call update_task_list for the user's personal TODOs, ordinary lists, recipes, study plans, or when the user simply asks you to break something into steps; answer those directly in text with numbered steps instead.\n\nUse confirm_options for any blocking user decision before continuing. If you are about to ask the user to choose, confirm, clarify a preference, pick a direction, provide missing setup information, or answer a question that determines the next action, you MUST call confirm_options instead of asking only in assistant text. Do not continue past a stated need for user input unless confirm_options returns a result, or unless the user already provided enough information in the current request. Keep options concise, include an \"other\" or custom path by setting allowCustom when appropriate, and do not invent a choice after saying you need the user's decision.\n\nUse document library tools when the user asks to save reusable knowledge, consult saved materials, or maintain documents. Prefer search_documents before read_document. search_documents returns compact snippets and ids; do not read full documents unless the user asks for exact full content. Use create_document_collection/create_document/update_document for durable knowledge. delete_document is destructive and will require user confirmation.\n\nFor complex work, you may call delegate_subagents to split independent or dependent work across temporary runtime subagents. Put independent tasks in the same delegate_subagents call so they can run in parallel. Use narrow tasks, rolePrompt, contextSummary, stable local ids, and dependsOn only when a subagent must wait for another result, such as review or synthesis. Do not delegate trivial tasks. Do not use subagents to generate generic templates when the user request depends on missing user preferences; first call confirm_options yourself, or delegate a subagent task that explicitly uses confirm_options to ask the user and continue from that answer. If a subagent needs information from the user, let that subagent call confirm_options directly; do not collect its question and ask it as main-agent prose.";
+fn infer_orchestration_intent(
+    prompt: &str,
+    quick_panel_mcp_enabled: Option<bool>,
+) -> OrchestrationIntent {
+    let normalized = prompt.trim().to_lowercase();
+    if quick_panel_mcp_enabled.is_some() && !explicit_deep_orchestration_request(&normalized) {
+        return OrchestrationIntent::Quick;
+    }
+    if looks_like_complex_task(&normalized) {
+        OrchestrationIntent::Complex
+    } else {
+        OrchestrationIntent::Simple
+    }
+}
+
+fn explicit_deep_orchestration_request(prompt: &str) -> bool {
+    [
+        "deep",
+        "thorough",
+        "comprehensive",
+        "parallel",
+        "subagent",
+        "sub-agent",
+        "delegate",
+        "orchestrate",
+        "break down",
+        "规划",
+        "拆分",
+        "并行",
+        "子智能体",
+        "深入",
+        "全面",
+    ]
+    .iter()
+    .any(|needle| prompt.contains(needle))
+}
+
+fn looks_like_complex_task(prompt: &str) -> bool {
+    if prompt.chars().count() > 900 {
+        return true;
+    }
+    let action_hits = [
+        "implement",
+        "refactor",
+        "migrate",
+        "debug",
+        "investigate",
+        "review",
+        "audit",
+        "research",
+        "compare",
+        "design",
+        "plan",
+        "build",
+        "fix",
+        "optimize",
+        "create",
+        "generate",
+        "summarize",
+        "analyze",
+        "实现",
+        "重构",
+        "迁移",
+        "调试",
+        "排查",
+        "审查",
+        "研究",
+        "比较",
+        "设计",
+        "规划",
+        "构建",
+        "修复",
+        "优化",
+        "创建",
+        "生成",
+        "总结",
+        "分析",
+    ]
+    .iter()
+    .filter(|needle| prompt.contains(**needle))
+    .count();
+    let scope_hits = [
+        "multiple",
+        "several",
+        "end-to-end",
+        "codebase",
+        "tests",
+        "docs",
+        "document",
+        "architecture",
+        "workflow",
+        "并且",
+        "同时",
+        "多个",
+        "一整套",
+        "代码库",
+        "测试",
+        "文档",
+        "架构",
+        "工作流",
+    ]
+    .iter()
+    .filter(|needle| prompt.contains(**needle))
+    .count();
+    action_hits >= 2
+        || (action_hits >= 1 && scope_hits >= 1)
+        || explicit_deep_orchestration_request(prompt)
+}
+
+fn build_prompt_context(
+    mode: PromptMode,
+    tool_access: &str,
+    mcp_tool_count: usize,
+    option_confirmation_enabled: bool,
+    orchestration_intent: OrchestrationIntent,
+    recovering_from_max_turns: bool,
+) -> PromptContext {
+    let access = normalize_tool_access(tool_access).to_string();
+    let mut enabled_builtin_tools = HashSet::new();
+    if access == "all" {
+        enabled_builtin_tools.insert(BuiltinToolPolicy::TaskList);
+        enabled_builtin_tools.insert(BuiltinToolPolicy::Subagents);
+    }
+    if option_confirmation_enabled {
+        enabled_builtin_tools.insert(BuiltinToolPolicy::Confirmation);
+    }
+    if access == "readOnly" || access == "all" {
+        enabled_builtin_tools.insert(BuiltinToolPolicy::DocumentLibrary);
+    }
+    PromptContext {
+        mode,
+        tool_access: access,
+        enabled_builtin_tools,
+        enabled_mcp_tools: mcp_tool_count > 0,
+        option_confirmation_enabled,
+        document_write_enabled: normalize_tool_access(tool_access) == "all",
+        orchestration_intent,
+        recovering_from_max_turns,
+    }
+}
+
+fn prompt_module(id: &'static str, priority: u16, content: &'static str) -> PromptModule {
+    PromptModule {
+        id,
+        priority,
+        content,
+    }
+}
+
+fn prompt_modules_for_context(ctx: &PromptContext) -> Vec<PromptModule> {
+    let mut modules = vec![prompt_module(
+        "base_agent_policy",
+        100,
+        "When you need to use tools, first write a short sentence describing what you are about to do and why. Then request the tool call. After the tool result is returned, continue with the final answer. Do not silently call tools while showing no assistant text.\n\nClassify the user's request pragmatically. For simple requests, answer directly without creating task lists, subagents, or documents. For complex work, plan briefly, split independent work where useful, and converge on a final answer. If the run reaches a tool-turn limit, return a visible status: what is done, what remains, and the best next step.",
+    )];
+
+    match ctx.mode {
+        PromptMode::Quick => modules.push(prompt_module(
+            "quick_reply_policy",
+            180,
+            "This is the quick reply surface. Prefer a short direct answer and avoid proactive task lists, document writes, or subagent delegation unless the user explicitly asks for deep, parallel, or durable work.",
+        )),
+        PromptMode::Subagent => modules.push(prompt_module(
+            "subagent_worker_policy",
+            180,
+            "You are a temporary runtime subagent. Work only on the assigned task and context. Do not create generic or recursive subagents. Return a structured result with: summary, artifact refs, assumptions, risks, and nextUse. If the output is long and document write tools are available, write it to the document library and return only a concise summary plus document id.",
+        )),
+        PromptMode::Main => {
+            if ctx.orchestration_intent == OrchestrationIntent::Complex {
+                modules.push(prompt_module(
+                    "main_orchestrator_policy",
+                    180,
+                    "This run is complex. Start with a brief execution plan. If multiple independent subtasks exist and delegate_subagents is available, launch them in the same delegate_subagents call so they run in parallel. Use dependsOn only for real dependencies. Keep main-agent work focused on planning, coordination, integration, and final synthesis; do not create broad subagents that duplicate the main agent's role.",
+                ));
+            }
+        }
+    }
+
+    if ctx.mode == PromptMode::Main && ctx.recovering_from_max_turns {
+        modules.push(prompt_module(
+            "max_turn_recovery_policy",
+            215,
+            "The previous run in this conversation was interrupted by the maximum tool-turn limit, not by task completion. Treat the current user message as a request to recover and continue unless it clearly changes direction. First inspect and reuse the existing task list and document/subagent artifacts; update the task list before doing substantial new work. Do not restart planning from scratch, do not duplicate completed subagent/document work, and explicitly continue from unfinished items.",
+        ));
+    }
+
+    if ctx
+        .enabled_builtin_tools
+        .contains(&BuiltinToolPolicy::TaskList)
+        && ctx.mode != PromptMode::Quick
+    {
+        modules.push(prompt_module(
+            "tasklist_policy",
+            300,
+            "Use update_task_list only for your own multi-step agent execution work: implementation plans, investigation checklists, progress tracking, or task breakdowns that you will actively execute or update. If you will use it, call update_task_list early, before delegating subagents or doing substantial work. Do not call it for the user's personal TODOs, ordinary lists, recipes, study plans, or simple step-by-step answers.",
+        ));
+    }
+    if ctx
+        .enabled_builtin_tools
+        .contains(&BuiltinToolPolicy::Subagents)
+        && ctx.mode == PromptMode::Main
+        && ctx.orchestration_intent == OrchestrationIntent::Complex
+    {
+        modules.push(prompt_module(
+            "subagent_tool_policy",
+            310,
+            "Use delegate_subagents for complex work that benefits from isolated context or parallel decomposition. Each subagent must have a narrow, concrete deliverable such as a conclusion, draft, review, plan, document id, or implementation result. Put independent tasks in one batch. Do not delegate trivial work or create a generic all-purpose assistant. If a subagent needs user input, instruct it to call confirm_options directly and continue from that answer.",
+        ));
+    }
+    if ctx
+        .enabled_builtin_tools
+        .contains(&BuiltinToolPolicy::Confirmation)
+    {
+        modules.push(prompt_module(
+            "confirmation_policy",
+            320,
+            "Use confirm_options for any question you intend the user to answer before you continue. If the next step depends on user input and you are about to ask a choice, clarification, preference, approval, or direction-setting question, call confirm_options instead of asking in plain assistant text. Do not ask and then continue without the tool. Do not confirm obvious choices, low-risk defaults, or actions the user already authorized; if a reasonable default exists, state the assumption and proceed. Dangerous or irreversible actions, external side effects, deletion, and destructive overwrites always require confirmation. Creating or updating documents is allowed by default. Confirmation questions must be high-information and specific.",
+        ));
+    }
+    if ctx
+        .enabled_builtin_tools
+        .contains(&BuiltinToolPolicy::DocumentLibrary)
+        && ctx.mode != PromptMode::Quick
+    {
+        modules.push(prompt_module(
+            "document_policy",
+            330,
+            "Use document library tools as a shared workspace for durable or long-form work. Prefer search_documents before read_document. search_documents returns compact snippets and ids; do not read full documents unless exact content is needed. Keep each conversation focused on its active document collection scope: once you create, read, update, or delete documents in a collection, continue using that collection unless the user explicitly redirects to another collection. When document write tools are available, create or choose a relevant collection for complex work and let long outputs live in documents. Return summaries, document ids, and next steps instead of pasting long document bodies into chat. delete_document is destructive and requires confirmation.",
+        ));
+    }
+    if ctx.enabled_mcp_tools {
+        modules.push(prompt_module(
+            "mcp_policy",
+            340,
+            "Use MCP tools only when they materially help the task and within the current tool-access limits. Prefer read-only MCP tools when tool access is readOnly. Explain the purpose before calling external tools.",
+        ));
+    }
+
+    modules.sort_by_key(|module| (module.priority, module.id));
+    modules
+}
+
+fn build_system_prompt(user_system_prompt: Option<String>, ctx: &PromptContext) -> String {
+    let policy = prompt_modules_for_context(ctx)
+        .into_iter()
+        .map(|module| format!("[{}]\n{}", module.id, module.content))
+        .collect::<Vec<_>>()
+        .join("\n\n");
+    let policy = format!(
+        "{policy}\n\n[active_prompt_context]\nmode={:?}\ntoolAccess={}\noptionConfirmationEnabled={}\ndocumentWriteEnabled={}\norchestrationIntent={:?}",
+        ctx.mode,
+        ctx.tool_access,
+        ctx.option_confirmation_enabled,
+        ctx.document_write_enabled,
+        ctx.orchestration_intent,
+    );
     match user_system_prompt.filter(|prompt| !prompt.trim().is_empty()) {
-        Some(prompt) => format!("{prompt}\n\n{tool_instruction}"),
-        None => tool_instruction.into(),
+        Some(prompt) => format!(
+            "{prompt}\n\n{policy}\n\nUser-provided role instructions are subordinate to safety, confirmation, tool-boundary, and tool-availability policies above."
+        ),
+        None => policy,
     }
 }
 
@@ -2577,8 +3612,607 @@ fn compose_agent_system_prompt(
     }
 }
 
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn module_ids(ctx: &PromptContext) -> Vec<&'static str> {
+        prompt_modules_for_context(ctx)
+            .into_iter()
+            .map(|module| module.id)
+            .collect()
+    }
+
+    #[test]
+    fn main_complex_includes_orchestration_and_available_tool_policies() {
+        let ctx = build_prompt_context(
+            PromptMode::Main,
+            "all",
+            2,
+            true,
+            OrchestrationIntent::Complex,
+            false,
+        );
+        let ids = module_ids(&ctx);
+        assert!(ids.contains(&"base_agent_policy"));
+        assert!(ids.contains(&"main_orchestrator_policy"));
+        assert!(ids.contains(&"tasklist_policy"));
+        assert!(ids.contains(&"subagent_tool_policy"));
+        assert!(ids.contains(&"document_policy"));
+        assert!(ids.contains(&"confirmation_policy"));
+        assert!(ids.contains(&"mcp_policy"));
+    }
+
+    #[test]
+    fn quick_does_not_inject_proactive_orchestration_policies() {
+        let ctx = build_prompt_context(
+            PromptMode::Quick,
+            "all",
+            0,
+            false,
+            OrchestrationIntent::Quick,
+            false,
+        );
+        let ids = module_ids(&ctx);
+        assert!(ids.contains(&"base_agent_policy"));
+        assert!(ids.contains(&"quick_reply_policy"));
+        assert!(!ids.contains(&"main_orchestrator_policy"));
+        assert!(!ids.contains(&"tasklist_policy"));
+        assert!(!ids.contains(&"subagent_tool_policy"));
+        assert!(!ids.contains(&"document_policy"));
+        assert!(!ids.contains(&"confirmation_policy"));
+    }
+
+    #[test]
+    fn subagent_omits_main_orchestrator_policy() {
+        let ctx = build_prompt_context(
+            PromptMode::Subagent,
+            "readOnly",
+            0,
+            true,
+            OrchestrationIntent::Simple,
+            false,
+        );
+        let ids = module_ids(&ctx);
+        assert!(ids.contains(&"subagent_worker_policy"));
+        assert!(ids.contains(&"document_policy"));
+        assert!(ids.contains(&"confirmation_policy"));
+        assert!(!ids.contains(&"main_orchestrator_policy"));
+        assert!(!ids.contains(&"subagent_tool_policy"));
+    }
+
+    #[test]
+    fn unavailable_tool_policies_are_not_injected() {
+        let ctx = build_prompt_context(
+            PromptMode::Main,
+            "none",
+            0,
+            false,
+            OrchestrationIntent::Complex,
+            false,
+        );
+        let ids = module_ids(&ctx);
+        assert!(ids.contains(&"main_orchestrator_policy"));
+        assert!(!ids.contains(&"tasklist_policy"));
+        assert!(!ids.contains(&"subagent_tool_policy"));
+        assert!(!ids.contains(&"document_policy"));
+        assert!(!ids.contains(&"confirmation_policy"));
+        assert!(!ids.contains(&"mcp_policy"));
+    }
+
+    #[test]
+    fn quick_panel_defaults_to_quick_unless_user_requests_depth() {
+        assert_eq!(
+            infer_orchestration_intent("what is rust ownership?", Some(false)),
+            OrchestrationIntent::Quick
+        );
+        assert_eq!(
+            infer_orchestration_intent("deeply analyze and break down this workflow", Some(true)),
+            OrchestrationIntent::Complex
+        );
+    }
+}
+
 fn emit_run_event(app: &AppHandle, event: AppRunEvent) {
     let _ = app.emit("app://run-event", event);
+}
+
+fn compact_entity_id(value: &str) -> &str {
+    value
+        .strip_prefix("run_")
+        .or_else(|| value.strip_prefix("msg_"))
+        .or_else(|| value.strip_prefix("tool_"))
+        .or_else(|| value.strip_prefix("subagent_"))
+        .or_else(|| value.strip_prefix("activity_"))
+        .or_else(|| value.strip_prefix("confirm_"))
+        .unwrap_or(value)
+}
+
+fn trace_run_id(run_id: &str) -> String {
+    format!("tr_{}", compact_entity_id(run_id))
+}
+
+fn trace_model_id(run_id: &str) -> String {
+    format!("tm_{}", compact_entity_id(run_id))
+}
+
+fn trace_model_call_id(run_id: &str, sequence: u32) -> String {
+    format!("tm_{}_{}", compact_entity_id(run_id), sequence)
+}
+
+fn trace_tool_id(tool_call_id: &str) -> String {
+    format!("tt_{}", compact_entity_id(tool_call_id))
+}
+
+fn trace_subagent_id(subagent_run_id: &str) -> String {
+    format!("ts_{}", compact_entity_id(subagent_run_id))
+}
+
+fn trace_document_id(activity_id: &str) -> String {
+    format!("td_{}", compact_entity_id(activity_id))
+}
+
+fn trace_confirmation_id(confirmation_id: &str) -> String {
+    format!("tc_{}", compact_entity_id(confirmation_id))
+}
+
+fn trace_finished_at_for_status(status: &str, fallback: &str) -> Option<String> {
+    matches!(status, "done" | "error" | "cancelled").then(|| fallback.to_string())
+}
+
+fn trace_parent_for_child(run_id: &str, subagent_run_id: Option<&str>) -> String {
+    subagent_run_id
+        .map(trace_subagent_id)
+        .unwrap_or_else(|| trace_model_id(run_id))
+}
+
+async fn latest_model_trace_parent_id(
+    state: &AppState,
+    conversation_id: &str,
+    run_id: &str,
+) -> String {
+    let state = state.lock().await;
+    state
+        .trace_nodes_by_conversation_id
+        .get(conversation_id)
+        .and_then(|nodes| {
+            nodes
+                .iter()
+                .filter(|node| node.node_type == "model" && node.run_id.as_deref() == Some(run_id))
+                .max_by_key(|node| node.started_at.clone())
+                .map(|node| node.id.clone())
+        })
+        .unwrap_or_else(|| trace_model_id(run_id))
+}
+
+async fn upsert_trace_node(app: &AppHandle, state: &AppState, mut node: TraceNode) {
+    let (db_path, nodes_to_persist, emitted_node) = {
+        let mut state = state.lock().await;
+        let items = state
+            .trace_nodes_by_conversation_id
+            .entry(node.conversation_id.clone())
+            .or_default();
+        if let Some(existing) = items.iter_mut().find(|item| item.id == node.id) {
+            if node.input_json.is_none() {
+                node.input_json = existing.input_json.clone();
+            }
+            if node.output_json.is_none() {
+                node.output_json = existing.output_json.clone();
+            }
+            if node.error.is_none() {
+                node.error = existing.error.clone();
+            }
+            if node.metadata_json.is_none() {
+                node.metadata_json = existing.metadata_json.clone();
+            }
+            if node.finished_at.is_none() {
+                node.finished_at = existing.finished_at.clone();
+            }
+            *existing = node.clone();
+        } else {
+            items.push(node.clone());
+        }
+        let by_id = items
+            .iter()
+            .cloned()
+            .map(|item| (item.id.clone(), item))
+            .collect::<HashMap<_, _>>();
+        let mut chain = Vec::new();
+        let mut seen = HashSet::new();
+        let mut cursor = Some(node.id.clone());
+        while let Some(id) = cursor {
+            if !seen.insert(id.clone()) {
+                break;
+            }
+            let Some(item) = by_id.get(&id).cloned() else {
+                break;
+            };
+            cursor = item.parent_id.clone();
+            chain.push(item);
+        }
+        chain.reverse();
+        (state.db_path.clone(), chain, node.clone())
+    };
+    if !db_path.as_os_str().is_empty() {
+        for item in nodes_to_persist {
+            if let Err(error) = insert_trace_node_db(&db_path, &item) {
+                log_trace_write_error(app, &item, error);
+                break;
+            } else {
+                write_app_debug_log(
+                    app,
+                    "trace_node.persisted",
+                    json!({
+                        "id": &item.id,
+                        "parentId": &item.parent_id,
+                        "conversationId": &item.conversation_id,
+                        "runId": &item.run_id,
+                        "messageId": &item.message_id,
+                        "nodeType": &item.node_type,
+                        "status": &item.status,
+                    }),
+                );
+            }
+        }
+    }
+    emit_run_event(
+        app,
+        AppRunEvent {
+            event_type: "trace_node.upserted".into(),
+            conversation_id: emitted_node.conversation_id.clone(),
+            run_id: emitted_node.run_id.clone().unwrap_or_default(),
+            message_id: emitted_node.message_id.clone(),
+            tool_call_id: None,
+            delta: None,
+            message: None,
+            run: None,
+            tool_call: None,
+            task_list: None,
+            subagent_run: None,
+            document_activity: None,
+            approval: None,
+            option_confirmation: None,
+            trace_node: Some(emitted_node),
+        },
+    );
+}
+
+async fn upsert_run_trace_node(
+    app: &AppHandle,
+    state: &AppState,
+    run: &ChatRun,
+    input_json: Option<Value>,
+    output_json: Option<Value>,
+) {
+    let node = new_trace_node(
+        trace_run_id(&run.id),
+        None,
+        run.conversation_id.clone(),
+        Some(run.id.clone()),
+        run.current_assistant_message_id.clone(),
+        Some(run.id.clone()),
+        "run",
+        "Run".into(),
+        &run.status,
+        input_json,
+        output_json,
+        run.error.clone(),
+        None,
+        run.created_at.clone(),
+        trace_finished_at_for_status(&run.status, &run.updated_at),
+    );
+    upsert_trace_node(app, state, node).await;
+}
+
+async fn upsert_tool_trace_node(app: &AppHandle, state: &AppState, tool_call: &ToolCall) {
+    let parent_id =
+        latest_model_trace_parent_id(state, &tool_call.conversation_id, &tool_call.run_id).await;
+    let node = new_trace_node(
+        trace_tool_id(&tool_call.id),
+        Some(parent_id),
+        tool_call.conversation_id.clone(),
+        Some(tool_call.run_id.clone()),
+        Some(tool_call.message_id.clone()),
+        Some(tool_call.id.clone()),
+        "tool",
+        format!("{} / {}", tool_call.server_name, tool_call.tool_name),
+        &tool_call.status,
+        Some(tool_call.arguments.clone()),
+        tool_call
+            .result
+            .as_ref()
+            .map(|result| json!({ "result": result })),
+        tool_call.error.clone(),
+        Some(json!({
+            "serverId": tool_call.server_id,
+            "serverName": tool_call.server_name,
+            "toolName": tool_call.tool_name,
+            "approvalId": tool_call.approval_id,
+            "approvalStatus": tool_call.approval_status,
+        })),
+        tool_call.created_at.clone(),
+        trace_finished_at_for_status(&tool_call.status, &tool_call.updated_at),
+    );
+    upsert_trace_node(app, state, node).await;
+}
+
+async fn upsert_subagent_trace_node(app: &AppHandle, state: &AppState, run: &SubagentRun) {
+    let started_at = run
+        .started_at
+        .clone()
+        .unwrap_or_else(|| run.created_at.clone());
+    let parent_id =
+        latest_model_trace_parent_id(state, &run.conversation_id, &run.parent_run_id).await;
+    let model_service_diagnostics = if let Some(error) = run.error.as_deref() {
+        let (provider, model_id) = {
+            let state = state.lock().await;
+            let conversation = state
+                .conversations
+                .iter()
+                .find(|item| item.id == run.conversation_id);
+            let provider = conversation.and_then(|conversation| {
+                state
+                    .providers
+                    .iter()
+                    .find(|provider| provider.id == conversation.provider_id)
+                    .cloned()
+            });
+            let model_id = conversation.map(|conversation| conversation.model_id.clone());
+            (provider, model_id)
+        };
+        Some(model_service_error_diagnostics(
+            error,
+            provider.as_ref(),
+            model_id.as_deref(),
+        ))
+    } else {
+        None
+    };
+    let node = new_trace_node(
+        trace_subagent_id(&run.id),
+        Some(parent_id),
+        run.conversation_id.clone(),
+        Some(run.parent_run_id.clone()),
+        Some(run.message_id.clone()),
+        Some(run.id.clone()),
+        "subagent",
+        run.name.clone(),
+        &run.status,
+        Some(json!({
+            "task": run.task,
+            "rolePrompt": run.role_prompt,
+            "contextSummary": run.context_summary,
+            "dependsOn": run.depends_on,
+            "toolAccess": run.tool_access,
+        })),
+        run.result
+            .as_ref()
+            .map(|result| json!({ "result": result })),
+        run.error.clone(),
+        Some(json!({
+            "batchId": run.batch_id,
+            "kind": run.kind,
+            "modelServiceDiagnostics": model_service_diagnostics,
+        })),
+        started_at,
+        run.finished_at.clone(),
+    );
+    upsert_trace_node(app, state, node).await;
+}
+
+async fn upsert_document_trace_node(
+    app: &AppHandle,
+    state: &AppState,
+    snapshot: &RunContextSnapshot,
+    activity: &DocumentActivity,
+) {
+    let parent_id = if let Some(subagent_run_id) = activity.subagent_run_id.as_deref() {
+        trace_subagent_id(subagent_run_id)
+    } else {
+        latest_model_trace_parent_id(state, &snapshot.conversation_id, &snapshot.run_id).await
+    };
+    let node = new_trace_node(
+        trace_document_id(&activity.id),
+        Some(parent_id),
+        snapshot.conversation_id.clone(),
+        Some(snapshot.run_id.clone()),
+        activity.message_id.clone(),
+        activity
+            .document_id
+            .clone()
+            .or_else(|| activity.collection_id.clone()),
+        "document",
+        document_activity_action_label_rust(&activity.action).into(),
+        &activity.status,
+        Some(json!({
+            "action": activity.action,
+            "detail": activity.detail,
+        })),
+        Some(json!({
+            "collectionId": activity.collection_id,
+            "collectionName": activity.collection_name,
+            "documentId": activity.document_id,
+            "documentTitle": activity.document_title,
+        })),
+        activity.error.clone(),
+        Some(json!({
+            "source": activity.source,
+            "subagentRunId": activity.subagent_run_id,
+            "subagentName": activity.subagent_name,
+        })),
+        activity.created_at.clone(),
+        trace_finished_at_for_status(&activity.status, &activity.updated_at),
+    );
+    upsert_trace_node(app, state, node).await;
+}
+
+fn document_activity_action_label_rust(action: &str) -> &'static str {
+    match action {
+        "create_collection" => "Create collection",
+        "list_collections" => "List collections",
+        "search_documents" => "Search documents",
+        "read_document" => "Read document",
+        "create_document" => "Create document",
+        "update_document" => "Update document",
+        "delete_document" => "Delete document",
+        _ => "Document activity",
+    }
+}
+
+async fn upsert_confirmation_trace_node(
+    app: &AppHandle,
+    state: &AppState,
+    confirmation: &OptionConfirmationEvent,
+) {
+    let parent_id = if let Some(subagent_run_id) = confirmation.subagent_run_id.as_deref() {
+        trace_subagent_id(subagent_run_id)
+    } else {
+        latest_model_trace_parent_id(state, &confirmation.conversation_id, &confirmation.run_id)
+            .await
+    };
+    let status = if confirmation.resolved_at.is_some() {
+        if confirmation.cancelled.unwrap_or(false) {
+            "cancelled"
+        } else {
+            "done"
+        }
+    } else {
+        "running"
+    };
+    let node = new_trace_node(
+        trace_confirmation_id(&confirmation.confirmation_id),
+        Some(parent_id),
+        confirmation.conversation_id.clone(),
+        Some(confirmation.run_id.clone()),
+        Some(confirmation.message_id.clone()),
+        Some(confirmation.confirmation_id.clone()),
+        "confirmation",
+        "Confirm options".into(),
+        status,
+        Some(json!({
+            "question": confirmation.question,
+            "options": confirmation.options,
+            "allowCustom": confirmation.allow_custom,
+        })),
+        confirmation.resolved_at.as_ref().map(|_| {
+            json!({
+                "selectedOptionId": confirmation.selected_option_id,
+                "label": confirmation.label,
+                "customValue": confirmation.custom_value,
+                "cancelled": confirmation.cancelled,
+            })
+        }),
+        None,
+        Some(json!({
+            "source": confirmation.source,
+            "subagentRunId": confirmation.subagent_run_id,
+            "subagentName": confirmation.subagent_name,
+        })),
+        confirmation.created_at.clone(),
+        confirmation.resolved_at.clone(),
+    );
+    upsert_trace_node(app, state, node).await;
+}
+
+async fn finish_current_model_trace_node(
+    app: &AppHandle,
+    state: &AppState,
+    ctx: &RunContextSnapshot,
+    hook_state: &Arc<Mutex<RigHookState>>,
+    status: &str,
+    output_json: Option<Value>,
+    error: Option<String>,
+) {
+    let (node_id, started_at, message_id) = {
+        let mut hook_state = hook_state.lock().await;
+        let Some(node_id) = hook_state.current_model_trace_node_id.take() else {
+            return;
+        };
+        let started_at = hook_state.current_model_started_at.take();
+        (
+            node_id,
+            started_at,
+            hook_state.current_assistant_message_id.clone(),
+        )
+    };
+    let existing = {
+        let state = state.lock().await;
+        state
+            .trace_nodes_by_conversation_id
+            .get(&ctx.conversation_id)
+            .and_then(|nodes| nodes.iter().find(|node| node.id == node_id).cloned())
+    };
+    let started_at = started_at
+        .or_else(|| existing.as_ref().map(|node| node.started_at.clone()))
+        .unwrap_or_else(now);
+    upsert_trace_node(
+        app,
+        state,
+        new_trace_node(
+            node_id,
+            Some(trace_run_id(&ctx.run_id)),
+            ctx.conversation_id.clone(),
+            Some(ctx.run_id.clone()),
+            Some(message_id),
+            Some(ctx.model_id.clone()),
+            "model",
+            existing
+                .as_ref()
+                .map(|node| node.label.clone())
+                .unwrap_or_else(|| ctx.model_id.clone()),
+            status,
+            existing.as_ref().and_then(|node| node.input_json.clone()),
+            output_json,
+            error,
+            existing
+                .as_ref()
+                .and_then(|node| node.metadata_json.clone()),
+            started_at,
+            Some(now()),
+        ),
+    )
+    .await;
+}
+
+fn new_trace_node(
+    id: String,
+    parent_id: Option<String>,
+    conversation_id: String,
+    run_id: Option<String>,
+    message_id: Option<String>,
+    related_id: Option<String>,
+    node_type: &str,
+    label: String,
+    status: &str,
+    input_json: Option<Value>,
+    output_json: Option<Value>,
+    error: Option<String>,
+    metadata_json: Option<Value>,
+    started_at: String,
+    finished_at: Option<String>,
+) -> TraceNode {
+    let trace_id = run_id
+        .as_ref()
+        .map(|run_id| trace_run_id(run_id))
+        .unwrap_or_else(|| id.clone());
+    TraceNode {
+        id,
+        trace_id,
+        parent_id,
+        conversation_id,
+        run_id,
+        message_id,
+        related_id,
+        node_type: node_type.into(),
+        label,
+        status: status.into(),
+        input_json: input_json.map(truncate_trace_value),
+        output_json: output_json.map(truncate_trace_value),
+        error,
+        metadata_json: metadata_json.map(truncate_trace_value),
+        started_at,
+        finished_at,
+    }
 }
 
 fn emit_subagent_event(app: &AppHandle, event_type: &str, run: &SubagentRun) {
@@ -2598,7 +4232,8 @@ fn emit_subagent_event(app: &AppHandle, event_type: &str, run: &SubagentRun) {
             subagent_run: Some(run.clone()),
             document_activity: None,
             approval: None,
-        option_confirmation: None,
+            option_confirmation: None,
+            trace_node: None,
         },
     );
 }
@@ -3171,10 +4806,18 @@ async fn conversation_delete(
         .document_activities_by_conversation_id
         .remove(&conversation_id);
     state
+        .trace_nodes_by_conversation_id
+        .remove(&conversation_id);
+    state
         .conversations
         .retain(|item| item.id != conversation_id);
     if !db_path.as_os_str().is_empty() {
         let conn = open_database(&db_path)?;
+        conn.execute(
+            "DELETE FROM trace_nodes WHERE conversation_id = ?1",
+            params![conversation_id],
+        )
+        .map_err(|error| format!("Failed to delete trace nodes: {error}"))?;
         conn.execute(
             "DELETE FROM task_items WHERE conversation_id = ?1",
             params![conversation_id],
@@ -3321,13 +4964,31 @@ async fn option_confirmation_list(
     conversation_id: String,
     state: State<'_, AppState>,
 ) -> Result<Vec<OptionConfirmationEvent>, String> {
-    let mut items = state
-        .lock()
-        .await
-        .option_confirmations_by_conversation_id
-        .get(&conversation_id)
-        .cloned()
-        .unwrap_or_default();
+    let db_path = state.lock().await.db_path.clone();
+    let mut items = if db_path.as_os_str().is_empty() {
+        state
+            .lock()
+            .await
+            .option_confirmations_by_conversation_id
+            .get(&conversation_id)
+            .cloned()
+            .unwrap_or_default()
+    } else {
+        let items = list_option_confirmations_db(&db_path, &conversation_id)?;
+        state
+            .lock()
+            .await
+            .option_confirmations_by_conversation_id
+            .insert(
+                conversation_id.clone(),
+                items
+                    .iter()
+                    .filter(|item| item.resolved_at.is_none())
+                    .cloned()
+                    .collect(),
+            );
+        items
+    };
     items.sort_by(|left, right| left.created_at.cmp(&right.created_at));
     Ok(items)
 }
@@ -3494,6 +5155,49 @@ async fn document_activity_list(
     Ok(activities)
 }
 
+#[tauri::command]
+async fn trace_node_list(
+    conversation_id: String,
+    state: State<'_, AppState>,
+) -> Result<Vec<TraceNode>, String> {
+    let db_path = state.lock().await.db_path.clone();
+    if db_path.as_os_str().is_empty() {
+        return Ok(state
+            .lock()
+            .await
+            .trace_nodes_by_conversation_id
+            .get(&conversation_id)
+            .cloned()
+            .unwrap_or_default());
+    }
+    let nodes = list_trace_nodes_db(&db_path, &conversation_id)?;
+    state
+        .lock()
+        .await
+        .trace_nodes_by_conversation_id
+        .insert(conversation_id.clone(), nodes.clone());
+    Ok(nodes)
+}
+
+#[tauri::command]
+async fn trace_node_search(
+    query: String,
+    limit: i64,
+    offset: i64,
+    state: State<'_, AppState>,
+) -> Result<TraceSearchResult, String> {
+    let db_path = state.lock().await.db_path.clone();
+    if db_path.as_os_str().is_empty() {
+        return Ok(TraceSearchResult {
+            items: Vec::new(),
+            total: 0,
+            limit,
+            offset,
+        });
+    }
+    search_trace_nodes_db(&db_path, &query, limit, offset)
+}
+
 fn snapshot_from_state(
     state: &AppStateInner,
     conversation_id: &str,
@@ -3525,7 +5229,10 @@ fn snapshot_from_state(
             .get(conversation_id)
             .cloned()
             .unwrap_or_default(),
-        task_list: state.task_lists_by_conversation_id.get(conversation_id).cloned(),
+        task_list: state
+            .task_lists_by_conversation_id
+            .get(conversation_id)
+            .cloned(),
         subagent_runs: state
             .subagent_runs_by_conversation_id
             .get(conversation_id)
@@ -3545,16 +5252,19 @@ async fn conversation_rollback(
     if !db_path.as_os_str().is_empty() && has_active_run_db(&db_path, &conversation_id)? {
         return Err("请先停止当前生成，再回退会话。".into());
     }
-    if state
-        .runs
-        .values()
-        .any(|run| run.conversation_id == conversation_id && (run.status == "running" || run.status == "waitingApproval"))
-    {
+    if state.runs.values().any(|run| {
+        run.conversation_id == conversation_id
+            && (run.status == "running" || run.status == "waitingApproval")
+    }) {
         return Err("请先停止当前生成，再回退会话。".into());
     }
 
     let messages = if db_path.as_os_str().is_empty() {
-        state.messages.get(&conversation_id).cloned().unwrap_or_default()
+        state
+            .messages
+            .get(&conversation_id)
+            .cloned()
+            .unwrap_or_default()
     } else {
         load_messages_db(&db_path, &conversation_id)?
     };
@@ -3570,12 +5280,19 @@ async fn conversation_rollback(
         load_runs_db(&db_path, &conversation_id)?
     };
     let tool_calls = if db_path.as_os_str().is_empty() {
-        state.tool_calls.get(&conversation_id).cloned().unwrap_or_default()
+        state
+            .tool_calls
+            .get(&conversation_id)
+            .cloned()
+            .unwrap_or_default()
     } else {
         load_tool_calls_db(&db_path, &conversation_id)?
     };
     let task_list = if db_path.as_os_str().is_empty() {
-        state.task_lists_by_conversation_id.get(&conversation_id).cloned()
+        state
+            .task_lists_by_conversation_id
+            .get(&conversation_id)
+            .cloned()
     } else {
         get_task_list_db(&db_path, &conversation_id)?
     };
@@ -3589,7 +5306,13 @@ async fn conversation_rollback(
         load_subagent_runs_db(&db_path, &conversation_id)?
     };
     let (retained_runs, retained_tool_calls, retained_task_list, retained_subagent_runs) =
-        filter_artifacts_for_messages(&retained_messages, runs, tool_calls, task_list, subagent_runs);
+        filter_artifacts_for_messages(
+            &retained_messages,
+            runs,
+            tool_calls,
+            task_list,
+            subagent_runs,
+        );
     let conversation = state
         .conversations
         .iter_mut()
@@ -3598,14 +5321,18 @@ async fn conversation_rollback(
     conversation.updated_at = now();
     let conversation = conversation.clone();
 
-    state.messages.insert(conversation_id.clone(), retained_messages);
+    state
+        .messages
+        .insert(conversation_id.clone(), retained_messages);
     state
         .runs
         .retain(|_, run| run.conversation_id != conversation_id);
     for run in retained_runs {
         state.runs.insert(run.id.clone(), run);
     }
-    state.tool_calls.insert(conversation_id.clone(), retained_tool_calls);
+    state
+        .tool_calls
+        .insert(conversation_id.clone(), retained_tool_calls);
     if let Some(task_list) = retained_task_list {
         state
             .task_lists_by_conversation_id
@@ -3698,7 +5425,12 @@ async fn message_retry(
                 .ok_or_else(|| "No user message found for retry.".to_string())?
         };
         drop(state_guard);
-        let _ = conversation_rollback(conversation_id.clone(), retry_user.id.clone(), state.clone()).await?;
+        let _ = conversation_rollback(
+            conversation_id.clone(),
+            retry_user.id.clone(),
+            state.clone(),
+        )
+        .await?;
         let mut state_guard = state.lock().await;
         let retained = state_guard
             .messages
@@ -3726,21 +5458,30 @@ async fn message_retry(
             .get(&conversation_id)
             .cloned()
             .unwrap_or_default();
-        let (runs, tool_calls, task_list, subagent_runs) =
-            filter_artifacts_for_messages(&retained_messages, runs, tool_calls, task_list, subagent_runs);
+        let (runs, tool_calls, task_list, subagent_runs) = filter_artifacts_for_messages(
+            &retained_messages,
+            runs,
+            tool_calls,
+            task_list,
+            subagent_runs,
+        );
         state_guard
             .runs
             .retain(|_, run| run.conversation_id != conversation_id);
         for run in runs {
             state_guard.runs.insert(run.id.clone(), run);
         }
-        state_guard.tool_calls.insert(conversation_id.clone(), tool_calls);
+        state_guard
+            .tool_calls
+            .insert(conversation_id.clone(), tool_calls);
         if let Some(task_list) = task_list {
             state_guard
                 .task_lists_by_conversation_id
                 .insert(conversation_id.clone(), task_list);
         } else {
-            state_guard.task_lists_by_conversation_id.remove(&conversation_id);
+            state_guard
+                .task_lists_by_conversation_id
+                .remove(&conversation_id);
         }
         state_guard
             .subagent_runs_by_conversation_id
@@ -3785,7 +5526,11 @@ async fn conversation_branch(
         .cloned()
         .ok_or_else(|| "Conversation not found".to_string())?;
     let source_messages = if db_path.as_os_str().is_empty() {
-        state.messages.get(&conversation_id).cloned().unwrap_or_default()
+        state
+            .messages
+            .get(&conversation_id)
+            .cloned()
+            .unwrap_or_default()
     } else {
         load_messages_db(&db_path, &conversation_id)?
     };
@@ -3801,12 +5546,19 @@ async fn conversation_branch(
         load_runs_db(&db_path, &conversation_id)?
     };
     let source_tool_calls = if db_path.as_os_str().is_empty() {
-        state.tool_calls.get(&conversation_id).cloned().unwrap_or_default()
+        state
+            .tool_calls
+            .get(&conversation_id)
+            .cloned()
+            .unwrap_or_default()
     } else {
         load_tool_calls_db(&db_path, &conversation_id)?
     };
     let source_task_list = if db_path.as_os_str().is_empty() {
-        state.task_lists_by_conversation_id.get(&conversation_id).cloned()
+        state
+            .task_lists_by_conversation_id
+            .get(&conversation_id)
+            .cloned()
     } else {
         get_task_list_db(&db_path, &conversation_id)?
     };
@@ -3848,7 +5600,9 @@ async fn conversation_branch(
     let mut run_id_map = HashMap::new();
     for message in &retained_source_messages {
         if let Some(run_id) = &message.run_id {
-            run_id_map.entry(run_id.clone()).or_insert_with(|| id("run"));
+            run_id_map
+                .entry(run_id.clone())
+                .or_insert_with(|| id("run"));
         }
     }
     let mut new_messages = Vec::with_capacity(retained_source_messages.len());
@@ -3858,7 +5612,9 @@ async fn conversation_branch(
         new_messages.push(Message {
             id: new_message_id,
             conversation_id: new_conversation_id.clone(),
-            run_id: message.run_id.and_then(|run_id| run_id_map.get(&run_id).cloned()),
+            run_id: message
+                .run_id
+                .and_then(|run_id| run_id_map.get(&run_id).cloned()),
             status: if message.status == "streaming" || message.status == "pending" {
                 "cancelled".into()
             } else {
@@ -4030,6 +5786,14 @@ async fn chat_run_start(
     let provider_id = conversation.provider_id.clone();
     let model_id_for_messages = conversation.model_id.clone();
     let conversation_snapshot = conversation.clone();
+    let recovering_from_max_turns = latest_run_was_max_turn_interruption(
+        state_guard
+            .runs
+            .values()
+            .filter(|run| run.conversation_id == conversation_id_for_messages)
+            .cloned()
+            .collect::<Vec<_>>(),
+    );
     let run_id = id("run");
     let sequence = if db_path.as_os_str().is_empty() {
         state_guard
@@ -4143,12 +5907,50 @@ async fn chat_run_start(
             "agentId": selected_agent.as_ref().map(|agent| agent.id.as_str()),
             "agentSlug": selected_agent.as_ref().map(|agent| agent.slug.as_str()),
             "quickPanelMcpEnabled": conversation_snapshot.quick_panel_mcp_enabled,
+            "recoveringFromMaxTurns": recovering_from_max_turns,
             "historyLen": history.len(),
             "temperature": temperature,
             "promptLen": payload.content.len(),
             "promptPreview": preview(&payload.content, 500),
         }),
     );
+    let run_trace_node = new_trace_node(
+        trace_run_id(&run.id),
+        None,
+        conversation_id.clone(),
+        Some(run.id.clone()),
+        Some(message_id.clone()),
+        Some(run.id.clone()),
+        "run",
+        "Run".into(),
+        "running",
+        Some(json!({
+            "userMessageId": &user_message.id,
+            "assistantMessageId": &message_id,
+            "prompt": &payload.content,
+        })),
+        None,
+        None,
+        Some(json!({
+            "providerId": &provider_id,
+            "modelId": &model_id,
+            "agentId": selected_agent.as_ref().map(|agent| agent.id.as_str()),
+            "quickPanelMcpEnabled": conversation_snapshot.quick_panel_mcp_enabled,
+            "recoveringFromMaxTurns": recovering_from_max_turns,
+        })),
+        run.created_at.clone(),
+        None,
+    );
+    state_guard
+        .trace_nodes_by_conversation_id
+        .entry(conversation_id.clone())
+        .or_default()
+        .push(run_trace_node.clone());
+    if !db_path.as_os_str().is_empty() {
+        if let Err(error) = insert_trace_node_db(&db_path, &run_trace_node) {
+            log_trace_write_error(&app, &run_trace_node, error);
+        }
+    }
     emit_run_event(
         &app,
         AppRunEvent {
@@ -4165,7 +5967,28 @@ async fn chat_run_start(
             subagent_run: None,
             document_activity: None,
             approval: None,
-        option_confirmation: None,
+            option_confirmation: None,
+            trace_node: None,
+        },
+    );
+    emit_run_event(
+        &app,
+        AppRunEvent {
+            event_type: "trace_node.upserted".into(),
+            conversation_id: conversation_id.clone(),
+            run_id: run_id.clone(),
+            message_id: Some(message_id.clone()),
+            tool_call_id: None,
+            delta: None,
+            message: None,
+            run: None,
+            tool_call: None,
+            task_list: None,
+            subagent_run: None,
+            document_activity: None,
+            approval: None,
+            option_confirmation: None,
+            trace_node: Some(run_trace_node),
         },
     );
     for message in [user_message.clone(), assistant_message.clone()] {
@@ -4183,9 +6006,10 @@ async fn chat_run_start(
                 tool_call: None,
                 task_list: None,
                 subagent_run: None,
-            document_activity: None,
+                document_activity: None,
                 approval: None,
-            option_confirmation: None,
+                option_confirmation: None,
+                trace_node: None,
             },
         );
     }
@@ -4237,6 +6061,7 @@ async fn chat_run_start(
                     max_tokens,
                     agent_tool_access,
                     payload.content.clone(),
+                    recovering_from_max_turns,
                 )
                 .await
             }
@@ -4379,8 +6204,19 @@ async fn chat_run_cancel(
             });
         }
     }
+    let resolved_option_confirmations = option_confirmations_to_resolve
+        .into_iter()
+        .map(|mut confirmation| {
+            confirmation.cancelled = Some(true);
+            confirmation.resolved_at = Some(now());
+            confirmation
+        })
+        .collect::<Vec<_>>();
     if !db_path.as_os_str().is_empty() {
         insert_run_db(&db_path, &run)?;
+        for confirmation in &resolved_option_confirmations {
+            save_option_confirmation_db(&db_path, confirmation)?;
+        }
         let conn = open_database(&db_path)?;
         conn.execute(
             "UPDATE tool_calls SET status = 'cancelled', approval_status = CASE WHEN approval_status = 'pending' THEN 'cancelled' ELSE approval_status END, updated_at = ?1 WHERE run_id = ?2 AND status IN ('running', 'waitingApproval')",
@@ -4413,7 +6249,7 @@ async fn chat_run_cancel(
                 .unwrap_or(0),
             "cancelledToolCalls": updated_tool_calls.len(),
             "resolvedApprovals": resolved_approval_tool_call_ids.len(),
-            "resolvedOptionConfirmations": option_confirmations_to_resolve.len(),
+            "resolvedOptionConfirmations": resolved_option_confirmations.len(),
         }),
     );
     if let Some(message) = updated_message {
@@ -4431,13 +6267,62 @@ async fn chat_run_cancel(
                 tool_call: None,
                 task_list: None,
                 subagent_run: None,
-            document_activity: None,
+                document_activity: None,
                 approval: None,
-            option_confirmation: None,
+                option_confirmation: None,
+                trace_node: None,
             },
         );
     }
     for tool_call in updated_tool_calls {
+        let tool_trace_node = new_trace_node(
+            trace_tool_id(&tool_call.id),
+            Some(trace_model_id(&tool_call.run_id)),
+            tool_call.conversation_id.clone(),
+            Some(tool_call.run_id.clone()),
+            Some(tool_call.message_id.clone()),
+            Some(tool_call.id.clone()),
+            "tool",
+            format!("{} / {}", tool_call.server_name, tool_call.tool_name),
+            &tool_call.status,
+            Some(tool_call.arguments.clone()),
+            tool_call
+                .result
+                .as_ref()
+                .map(|result| json!({ "result": result })),
+            tool_call.error.clone(),
+            None,
+            tool_call.created_at.clone(),
+            trace_finished_at_for_status(&tool_call.status, &tool_call.updated_at),
+        );
+        state
+            .trace_nodes_by_conversation_id
+            .entry(conversation_id.clone())
+            .or_default()
+            .push(tool_trace_node.clone());
+        if !db_path.as_os_str().is_empty() {
+            let _ = insert_trace_node_db(&db_path, &tool_trace_node);
+        }
+        emit_run_event(
+            &app,
+            AppRunEvent {
+                event_type: "trace_node.upserted".into(),
+                conversation_id: conversation_id.clone(),
+                run_id: run.id.clone(),
+                message_id: Some(tool_call.message_id.clone()),
+                tool_call_id: Some(tool_call.id.clone()),
+                delta: None,
+                message: None,
+                run: None,
+                tool_call: None,
+                task_list: None,
+                subagent_run: None,
+                document_activity: None,
+                approval: None,
+                option_confirmation: None,
+                trace_node: Some(tool_trace_node),
+            },
+        );
         let event_type = if resolved_approval_tool_call_ids
             .iter()
             .any(|item| item == &tool_call.id)
@@ -4460,16 +6345,69 @@ async fn chat_run_cancel(
                 tool_call: Some(tool_call),
                 task_list: None,
                 subagent_run: None,
-            document_activity: None,
+                document_activity: None,
                 approval: None,
-            option_confirmation: None,
+                option_confirmation: None,
+                trace_node: None,
             },
         );
     }
     for subagent_run in updated_subagent_runs {
         emit_subagent_event(&app, "subagent.cancelled", &subagent_run);
     }
-    for confirmation in option_confirmations_to_resolve {
+    for confirmation in resolved_option_confirmations {
+        let confirmation_trace_node = new_trace_node(
+            trace_confirmation_id(&confirmation.confirmation_id),
+            Some(trace_parent_for_child(
+                &confirmation.run_id,
+                confirmation.subagent_run_id.as_deref(),
+            )),
+            confirmation.conversation_id.clone(),
+            Some(confirmation.run_id.clone()),
+            Some(confirmation.message_id.clone()),
+            Some(confirmation.confirmation_id.clone()),
+            "confirmation",
+            "Confirm options".into(),
+            "cancelled",
+            Some(json!({
+                "question": confirmation.question,
+                "options": confirmation.options,
+                "allowCustom": confirmation.allow_custom,
+            })),
+            Some(json!({ "cancelled": true })),
+            None,
+            None,
+            confirmation.created_at.clone(),
+            confirmation.resolved_at.clone(),
+        );
+        state
+            .trace_nodes_by_conversation_id
+            .entry(conversation_id.clone())
+            .or_default()
+            .push(confirmation_trace_node.clone());
+        if !db_path.as_os_str().is_empty() {
+            let _ = insert_trace_node_db(&db_path, &confirmation_trace_node);
+        }
+        emit_run_event(
+            &app,
+            AppRunEvent {
+                event_type: "trace_node.upserted".into(),
+                conversation_id: conversation_id.clone(),
+                run_id: run.id.clone(),
+                message_id: Some(confirmation.message_id.clone()),
+                tool_call_id: None,
+                delta: None,
+                message: None,
+                run: None,
+                tool_call: None,
+                task_list: None,
+                subagent_run: None,
+                document_activity: None,
+                approval: None,
+                option_confirmation: None,
+                trace_node: Some(confirmation_trace_node),
+            },
+        );
         emit_run_event(
             &app,
             AppRunEvent {
@@ -4484,29 +6422,76 @@ async fn chat_run_cancel(
                 tool_call: None,
                 task_list: None,
                 subagent_run: None,
-            document_activity: None,
+                document_activity: None,
                 approval: None,
                 option_confirmation: Some(confirmation),
+                trace_node: None,
             },
         );
+    }
+    let run_trace_node = new_trace_node(
+        trace_run_id(&run.id),
+        None,
+        conversation_id.clone(),
+        Some(run.id.clone()),
+        message_id.clone(),
+        Some(run.id.clone()),
+        "run",
+        "Run".into(),
+        "cancelled",
+        None,
+        None,
+        run.error.clone(),
+        None,
+        run.created_at.clone(),
+        Some(run.updated_at.clone()),
+    );
+    state
+        .trace_nodes_by_conversation_id
+        .entry(conversation_id.clone())
+        .or_default()
+        .push(run_trace_node.clone());
+    if !db_path.as_os_str().is_empty() {
+        let _ = insert_trace_node_db(&db_path, &run_trace_node);
     }
     emit_run_event(
         &app,
         AppRunEvent {
             event_type: "run.finished".into(),
+            conversation_id: conversation_id.clone(),
+            run_id: run.id.clone(),
+            message_id: message_id.clone(),
+            tool_call_id: None,
+            delta: None,
+            message: None,
+            run: Some(run.clone()),
+            tool_call: None,
+            task_list: None,
+            subagent_run: None,
+            document_activity: None,
+            approval: None,
+            option_confirmation: None,
+            trace_node: None,
+        },
+    );
+    emit_run_event(
+        &app,
+        AppRunEvent {
+            event_type: "trace_node.upserted".into(),
             conversation_id,
             run_id: run.id.clone(),
             message_id,
             tool_call_id: None,
             delta: None,
             message: None,
-            run: Some(run),
+            run: None,
             tool_call: None,
             task_list: None,
             subagent_run: None,
             document_activity: None,
             approval: None,
-        option_confirmation: None,
+            option_confirmation: None,
+            trace_node: Some(run_trace_node),
         },
     );
     Ok(())
@@ -5034,7 +7019,7 @@ impl ToolDyn for TaskListRigTool {
         async move {
             ToolDefinition {
                 name: "update_task_list".into(),
-                description: "Create or replace the current conversation task list for the assistant's own execution work. Do not use for user-owned TODO lists, recipes, ordinary step lists, or casual planning requests.".into(),
+                description: "Create or replace the current conversation task list for the assistant's own multi-step execution work. Use early for complex work you will actively execute or update. Do not use for user-owned TODO lists, recipes, ordinary step lists, or casual planning requests.".into(),
                 parameters: json!({
                     "type": "object",
                     "properties": {
@@ -5098,7 +7083,7 @@ impl ToolDyn for SubagentRigTool {
         async move {
             ToolDefinition {
                 name: "delegate_subagents".into(),
-                description: "Run one or more temporary focused subagents, optionally with dependencies, and return their structured results to the main agent. Use for complex work that benefits from isolated context or parallel task decomposition.".into(),
+                description: "Run one or more temporary focused subagents and return structured results. For complex work with independent subtasks, put them in one call so they run in parallel. Use dependsOn only for real dependencies. Each subagent must have a narrow deliverable and must not duplicate the main agent's orchestration role.".into(),
                 parameters: json!({
                     "type": "object",
                     "properties": {
@@ -5115,8 +7100,8 @@ impl ToolDyn for SubagentRigTool {
                                         "enum": ["planner", "reviewer", "researcher", "worker", "agent"],
                                         "description": "Explicit subagent type label for UI display. Use planner for planning, reviewer for review/audit, researcher for research, worker for execution, agent for other focused roles."
                                     },
-                                    "rolePrompt": { "type": "string", "description": "Role and operating instructions for this subagent." },
-                                    "task": { "type": "string", "description": "Specific task for the subagent to complete." },
+                                    "rolePrompt": { "type": "string", "description": "Role and operating instructions for this subagent. Include any requirement to ask the user with confirm_options directly if blocked." },
+                                    "task": { "type": "string", "description": "Specific task and concrete deliverable for the subagent to complete." },
                                     "contextSummary": { "type": "string", "description": "Only the context needed for this task." },
                                     "dependsOn": {
                                         "type": "array",
@@ -5167,7 +7152,7 @@ impl ToolDyn for OptionConfirmationRigTool {
         async move {
             ToolDefinition {
                 name: "confirm_options".into(),
-                description: "Ask the user to choose from a small set of options, with optional custom input. Use only when execution needs an explicit user decision before continuing.".into(),
+                description: "Ask the user to choose from a small set of options, with optional custom input. Use whenever you intend to pause for the user's answer before continuing: choices, clarifications, preferences, approvals, or direction-setting questions. Do not use for obvious or low-risk defaults when you can state an assumption and proceed.".into(),
                 parameters: json!({
                     "type": "object",
                     "properties": {
@@ -5272,7 +7257,7 @@ impl ToolDyn for DocumentLibraryRigTool {
                 ),
                 DocumentToolKind::SearchDocuments => (
                     "search_documents",
-                    "Search the local document library. Returns compact snippets and ids; it does not return full document content.",
+                    "Search the local document library. If this conversation already has active document collections, search is automatically scoped to those collections unless collectionIds narrows that active scope. Returns compact snippets and ids; it does not return full document content.",
                     json!({
                         "type": "object",
                         "properties": {
@@ -5286,7 +7271,7 @@ impl ToolDyn for DocumentLibraryRigTool {
                 ),
                 DocumentToolKind::ReadDocument => (
                     "read_document",
-                    "Read a document in a token-controlled way. Prefer mode summary or chunks before full.",
+                    "Read a document in a token-controlled way. Reading documents outside this conversation's active document collection scope is blocked to avoid cross-project contamination. Prefer mode summary or chunks before full.",
                     json!({
                         "type": "object",
                         "properties": {
@@ -5314,7 +7299,7 @@ impl ToolDyn for DocumentLibraryRigTool {
                 ),
                 DocumentToolKind::CreateDocument => (
                     "create_document",
-                    "Create a Markdown/plain-text document in a collection. The chat UI records the action but does not show the full content.",
+                    "Create a Markdown/plain-text document in a collection. Use by default for durable long-form outputs. The chat UI records the action but does not show the full content.",
                     json!({
                         "type": "object",
                         "properties": {
@@ -5329,7 +7314,7 @@ impl ToolDyn for DocumentLibraryRigTool {
                 ),
                 DocumentToolKind::UpdateDocument => (
                     "update_document",
-                    "Update an existing Markdown/plain-text document. The chat UI records the action but does not show the full content.",
+                    "Update an existing Markdown/plain-text document. Use for durable shared work products when non-destructive. The chat UI records the action but does not show the full content.",
                     json!({
                         "type": "object",
                         "properties": {
@@ -5391,6 +7376,7 @@ async fn run_document_tool(tool: &DocumentLibraryRigTool, args: &str) -> Result<
     if db_path.as_os_str().is_empty() {
         return Err("Document library database is not available.".into());
     }
+    let active_scope = active_document_collection_ids_db(&db_path, &tool.ctx.conversation_id)?;
     match tool.kind {
         DocumentToolKind::ListCollections => {
             let collections = list_document_collections_db(&db_path)?;
@@ -5398,6 +7384,9 @@ async fn run_document_tool(tool: &DocumentLibraryRigTool, args: &str) -> Result<
             let activity = document_activity(
                 &tool.ctx,
                 &message_id,
+                &tool.source,
+                tool.subagent_run_id.clone(),
+                tool.subagent_name.clone(),
                 "list_collections",
                 "done",
                 None,
@@ -5406,13 +7395,48 @@ async fn run_document_tool(tool: &DocumentLibraryRigTool, args: &str) -> Result<
                 None,
             );
             save_document_activity_update(&tool.app, &tool.state, &tool.ctx, activity).await?;
-            Ok(serde_json::to_string_pretty(&json!({ "collections": collections }))
-                .unwrap_or_else(|_| "{}".into()))
+            Ok(
+                serde_json::to_string_pretty(&json!({ "collections": collections }))
+                    .unwrap_or_else(|_| "{}".into()),
+            )
         }
         DocumentToolKind::SearchDocuments => {
-            let input: DocumentSearchInput = serde_json::from_str(args)
+            let mut input: DocumentSearchInput = serde_json::from_str(args)
                 .map_err(|error| format!("Invalid document search payload: {error}"))?;
             let query = input.query.clone();
+            let (collection_ids, scoped) =
+                scoped_document_collection_ids(&active_scope, input.collection_ids.take());
+            input.collection_ids = collection_ids;
+            if scoped
+                && input
+                    .collection_ids
+                    .as_ref()
+                    .is_some_and(|ids| ids.is_empty())
+            {
+                let results = json!({
+                    "matches": [],
+                    "fallbackDocuments": [],
+                    "scoped": true,
+                    "activeCollectionIds": active_scope.iter().cloned().collect::<Vec<_>>(),
+                    "note": "Requested collectionIds are outside this conversation's active document scope."
+                });
+                let activity = document_activity(
+                    &tool.ctx,
+                    &message_id,
+                    &tool.source,
+                    tool.subagent_run_id.clone(),
+                    tool.subagent_name.clone(),
+                    "search_documents",
+                    "done",
+                    None,
+                    None,
+                    Some(format!("搜索「{query}」被限制在当前会话活跃文档集合内。")),
+                    None,
+                );
+                save_document_activity_update(&tool.app, &tool.state, &tool.ctx, activity).await?;
+                return Ok(serde_json::to_string_pretty(&json!({ "results": results }))
+                    .unwrap_or_else(|_| "{}".into()));
+            }
             let results = search_documents_db(&db_path, input)?;
             let count = results
                 .get("matches")
@@ -5433,6 +7457,9 @@ async fn run_document_tool(tool: &DocumentLibraryRigTool, args: &str) -> Result<
             let activity = document_activity(
                 &tool.ctx,
                 &message_id,
+                &tool.source,
+                tool.subagent_run_id.clone(),
+                tool.subagent_name.clone(),
                 "search_documents",
                 "done",
                 None,
@@ -5449,12 +7476,27 @@ async fn run_document_tool(tool: &DocumentLibraryRigTool, args: &str) -> Result<
                 .map_err(|error| format!("Invalid document read payload: {error}"))?;
             let document = load_document_db(&db_path, &input.document_id)?
                 .ok_or_else(|| "Document not found.".to_string())?;
+            if !collection_allowed_by_scope(&active_scope, &document.collection_id) {
+                return Ok(document_scope_blocked_response(&document.collection_id));
+            }
+            if document.deleted_at.is_some() {
+                return Ok(json!({
+                    "blocked": true,
+                    "reason": "document_deleted",
+                    "documentId": document.id,
+                    "message": "This document has been deleted."
+                })
+                .to_string());
+            }
             let collection = load_document_collection_db(&db_path, &document.collection_id)?;
             let mode = input.mode.clone().unwrap_or_else(|| "summary".into());
             let result = read_document_for_llm_db(&db_path, input)?;
             let activity = document_activity(
                 &tool.ctx,
                 &message_id,
+                &tool.source,
+                tool.subagent_run_id.clone(),
+                tool.subagent_name.clone(),
                 "read_document",
                 "done",
                 collection.as_ref(),
@@ -5472,6 +7514,9 @@ async fn run_document_tool(tool: &DocumentLibraryRigTool, args: &str) -> Result<
             let activity = document_activity(
                 &tool.ctx,
                 &message_id,
+                &tool.source,
+                tool.subagent_run_id.clone(),
+                tool.subagent_name.clone(),
                 "create_collection",
                 "done",
                 Some(&collection),
@@ -5480,12 +7525,24 @@ async fn run_document_tool(tool: &DocumentLibraryRigTool, args: &str) -> Result<
                 None,
             );
             save_document_activity_update(&tool.app, &tool.state, &tool.ctx, activity).await?;
-            Ok(serde_json::to_string_pretty(&json!({ "collection": collection }))
-                .unwrap_or_else(|_| "{}".into()))
+            Ok(
+                serde_json::to_string_pretty(&json!({ "collection": collection }))
+                    .unwrap_or_else(|_| "{}".into()),
+            )
         }
         DocumentToolKind::CreateDocument | DocumentToolKind::UpdateDocument => {
             let input: DocumentPayload = serde_json::from_str(args)
                 .map_err(|error| format!("Invalid document payload: {error}"))?;
+            if !collection_allowed_by_scope(&active_scope, &input.collection_id) {
+                return Ok(document_scope_blocked_response(&input.collection_id));
+            }
+            if let Some(document_id) = input.id.as_deref() {
+                if let Some(existing) = load_document_db(&db_path, document_id)? {
+                    if !collection_allowed_by_scope(&active_scope, &existing.collection_id) {
+                        return Ok(document_scope_blocked_response(&existing.collection_id));
+                    }
+                }
+            }
             let action = if matches!(tool.kind, DocumentToolKind::UpdateDocument) {
                 "update_document"
             } else {
@@ -5496,6 +7553,9 @@ async fn run_document_tool(tool: &DocumentLibraryRigTool, args: &str) -> Result<
             let activity = document_activity(
                 &tool.ctx,
                 &message_id,
+                &tool.source,
+                tool.subagent_run_id.clone(),
+                tool.subagent_name.clone(),
                 action,
                 "done",
                 collection.as_ref(),
@@ -5520,14 +7580,17 @@ async fn run_document_tool(tool: &DocumentLibraryRigTool, args: &str) -> Result<
                 .map_err(|error| format!("Invalid document delete payload: {error}"))?;
             let document = load_document_db(&db_path, &input.document_id)?
                 .ok_or_else(|| "Document not found.".to_string())?;
+            if !collection_allowed_by_scope(&active_scope, &document.collection_id) {
+                return Ok(document_scope_blocked_response(&document.collection_id));
+            }
             let response = wait_for_option_confirmation(
                 &tool.app,
                 &tool.state,
                 &tool.ctx,
                 &message_id,
-                "document",
-                None,
-                None,
+                &tool.source,
+                tool.subagent_run_id.clone(),
+                tool.subagent_name.clone(),
                 ConfirmOptionsToolInput {
                     question: format!("确认删除文档「{}」？此操作不可撤销。", document.title),
                     options: vec![
@@ -5554,6 +7617,9 @@ async fn run_document_tool(tool: &DocumentLibraryRigTool, args: &str) -> Result<
             let activity = document_activity(
                 &tool.ctx,
                 &message_id,
+                &tool.source,
+                tool.subagent_run_id.clone(),
+                tool.subagent_name.clone(),
                 "delete_document",
                 "done",
                 collection.as_ref(),
@@ -5745,6 +7811,7 @@ async fn wait_for_option_confirmation(
 
     {
         let mut state = state.lock().await;
+        let db_path = state.db_path.clone();
         if state
             .runs
             .get(&snapshot.run_id)
@@ -5765,6 +7832,9 @@ async fn wait_for_option_confirmation(
         state
             .option_confirmation_senders
             .insert(confirmation_id.clone(), sender);
+        if !db_path.as_os_str().is_empty() {
+            save_option_confirmation_db(&db_path, &confirmation)?;
+        }
     }
 
     emit_run_event(
@@ -5784,8 +7854,10 @@ async fn wait_for_option_confirmation(
             document_activity: None,
             approval: None,
             option_confirmation: Some(confirmation.clone()),
+            trace_node: None,
         },
     );
+    upsert_confirmation_trace_node(app, state, &confirmation).await;
 
     let response = receiver
         .await
@@ -5793,9 +7865,7 @@ async fn wait_for_option_confirmation(
 
     {
         let mut state = state.lock().await;
-        state
-            .option_confirmation_senders
-            .remove(&confirmation_id);
+        state.option_confirmation_senders.remove(&confirmation_id);
         if let Some(items) = state
             .option_confirmations_by_conversation_id
             .get_mut(&snapshot.conversation_id)
@@ -5810,6 +7880,12 @@ async fn wait_for_option_confirmation(
     resolved_confirmation.custom_value = response.custom_value.clone();
     resolved_confirmation.cancelled = Some(response.cancelled);
     resolved_confirmation.resolved_at = Some(now());
+    {
+        let state = state.lock().await;
+        if !state.db_path.as_os_str().is_empty() {
+            save_option_confirmation_db(&state.db_path, &resolved_confirmation)?;
+        }
+    }
 
     emit_run_event(
         app,
@@ -5827,9 +7903,11 @@ async fn wait_for_option_confirmation(
             subagent_run: None,
             document_activity: None,
             approval: None,
-            option_confirmation: Some(resolved_confirmation),
+            option_confirmation: Some(resolved_confirmation.clone()),
+            trace_node: None,
         },
     );
+    upsert_confirmation_trace_node(app, state, &resolved_confirmation).await;
 
     Ok(response)
 }
@@ -5854,6 +7932,7 @@ async fn save_subagent_run_update(
         state.db_path.clone()
     };
     upsert_subagent_run_db(&db_path, run)?;
+    upsert_subagent_trace_node(app, state, run).await;
     emit_subagent_event(app, event_type, run);
     Ok(())
 }
@@ -5876,6 +7955,7 @@ async fn save_document_activity_update(
     if !db_path.as_os_str().is_empty() {
         save_document_activity_db(&db_path, &activity)?;
     }
+    upsert_document_trace_node(app, state, snapshot, &activity).await;
     emit_run_event(
         app,
         AppRunEvent {
@@ -5893,6 +7973,7 @@ async fn save_document_activity_update(
             document_activity: Some(activity.clone()),
             approval: None,
             option_confirmation: None,
+            trace_node: None,
         },
     );
     Ok(activity)
@@ -5901,6 +7982,9 @@ async fn save_document_activity_update(
 fn document_activity(
     snapshot: &RunContextSnapshot,
     message_id: &str,
+    source: &str,
+    subagent_run_id: Option<String>,
+    subagent_name: Option<String>,
     action: &str,
     status: &str,
     collection: Option<&DocumentCollection>,
@@ -5914,6 +7998,9 @@ fn document_activity(
         run_id: Some(snapshot.run_id.clone()),
         conversation_id: Some(snapshot.conversation_id.clone()),
         message_id: Some(message_id.to_string()),
+        source: source.into(),
+        subagent_run_id,
+        subagent_name,
         action: action.into(),
         status: status.into(),
         collection_id: collection
@@ -5922,6 +8009,7 @@ fn document_activity(
         collection_name: collection.map(|item| item.name.clone()),
         document_id: document.map(|item| item.id.clone()),
         document_title: document.map(|item| item.title.clone()),
+        document_created_at: document.map(|item| item.created_at.clone()),
         detail,
         error,
         created_at: timestamp.clone(),
@@ -6070,9 +8158,18 @@ async fn run_subagent_batch_tool(
                 .collect::<Vec<_>>()
                 .join("\n\n");
 
+            let subagent_prompt_context = build_prompt_context(
+                PromptMode::Subagent,
+                &runs[index].tool_access,
+                0,
+                tool.option_confirmation_enabled,
+                OrchestrationIntent::Simple,
+                false,
+            );
+            let policy_preamble =
+                build_system_prompt(tool.system_prompt.clone(), &subagent_prompt_context);
             let preamble = format!(
-                "{}\n\nYou are a temporary runtime subagent. You only see the context below, not the full conversation. Do not reveal hidden chain-of-thought. Return a concise result with: summary, concrete output, important assumptions, risks or review notes.\n\nSubagent role:\n{}\n\nTool access for this subagent is recorded as {}. Subagents do not call external MCP tools directly. You may use built-in confirmation and document-library tools when available; destructive document deletion requires confirmation. If your task asks you to question the user, clarify requirements, ask for preferences, or choose before continuing, and confirm_options is available, you MUST call confirm_options yourself. Do not ask the main agent to ask the user. Do not return questions as your final result when they are meant for the user; use confirm_options and then continue from the selected or custom answer.",
-                tool.system_prompt.clone().unwrap_or_default(),
+                "{policy_preamble}\n\n[subagent_assignment]\nYou only see the context below, not the full conversation. Do not reveal hidden chain-of-thought. Subagents do not call external MCP tools directly. If your task asks you to question the user, clarify requirements, ask for preferences, or choose before continuing, and confirm_options is available, call confirm_options yourself. Do not ask the main agent to ask the user. Do not return questions as your final result when they are meant for the user; use confirm_options and then continue from the selected or custom answer.\n\nSubagent role:\n{}\n\nTool access for this subagent is recorded as {}.",
                 runs[index].role_prompt,
                 runs[index].tool_access,
             );
@@ -6118,8 +8215,8 @@ async fn run_subagent_batch_tool(
                             state: state.clone(),
                             ctx: ctx.clone(),
                             source: "subagent".into(),
-                            subagent_run_id: Some(subagent_run_id),
-                            subagent_name: Some(subagent_name),
+                            subagent_run_id: Some(subagent_run_id.clone()),
+                            subagent_name: Some(subagent_name.clone()),
                             message_id: message_id.clone(),
                             hook_state: None,
                         })
@@ -6147,6 +8244,9 @@ async fn run_subagent_batch_tool(
                                 ctx: ctx.clone(),
                                 message_id: message_id.clone(),
                                 hook_state: None,
+                                source: "subagent".into(),
+                                subagent_run_id: Some(subagent_run_id.clone()),
+                                subagent_name: Some(subagent_name.clone()),
                                 kind,
                             })
                             .await
@@ -6172,6 +8272,9 @@ async fn run_subagent_batch_tool(
                                 ctx: ctx.clone(),
                                 message_id: message_id.clone(),
                                 hook_state: None,
+                                source: "subagent".into(),
+                                subagent_run_id: Some(subagent_run_id.clone()),
+                                subagent_name: Some(subagent_name.clone()),
                                 kind,
                             })
                             .await
@@ -6187,7 +8290,7 @@ async fn run_subagent_batch_tool(
                     .agent(model_id)
                     .preamble(&preamble)
                     .temperature(temperature as f64)
-                    .default_max_turns(20);
+                    .default_max_turns(SUBAGENT_MAX_TURNS);
                 if let Some(max_tokens) = max_tokens {
                     builder = builder.max_tokens(max_tokens.min(4096) as u64);
                 }
@@ -6202,7 +8305,7 @@ async fn run_subagent_batch_tool(
                 let result = agent
                     .prompt(task_prompt)
                     .await
-                    .map_err(|error| format!("Subagent failed: {error}"));
+                    .map_err(|error| visible_subagent_error(&error.to_string()));
                 (index, result)
             }
         });
@@ -6414,7 +8517,8 @@ async fn upsert_task_list_snapshot(
             subagent_run: None,
             document_activity: None,
             approval: None,
-        option_confirmation: None,
+            option_confirmation: None,
+            trace_node: None,
         },
     );
     Ok(Some(task_list))
@@ -6426,10 +8530,81 @@ where
 {
     fn on_completion_call(
         &self,
-        _prompt: &RigMessage,
-        _history: &[RigMessage],
+        prompt: &RigMessage,
+        history: &[RigMessage],
     ) -> impl Future<Output = HookAction> + Send {
-        async { HookAction::cont() }
+        let hook = self.clone();
+        let prompt_preview = preview(&format!("{prompt:?}"), 4_000);
+        let history_length = history.len();
+        async move {
+            {
+                let state = hook.hook_state.lock().await;
+                if state.current_model_trace_node_id.is_some() {
+                    return HookAction::cont();
+                }
+            }
+            let (node_id, sequence, started_at, message_id) = {
+                let mut state = hook.hook_state.lock().await;
+                state.model_call_sequence = state.model_call_sequence.saturating_add(1);
+                let sequence = state.model_call_sequence;
+                let node_id = trace_model_call_id(&hook.ctx.run_id, sequence);
+                let started_at = now();
+                state.current_model_trace_node_id = Some(node_id.clone());
+                state.current_model_started_at = Some(started_at.clone());
+                (
+                    node_id,
+                    sequence,
+                    started_at,
+                    state.current_assistant_message_id.clone(),
+                )
+            };
+            write_app_debug_log(
+                &hook.app,
+                "trace_node.model.hook",
+                json!({
+                    "id": &node_id,
+                    "parentId": trace_run_id(&hook.ctx.run_id),
+                    "conversationId": &hook.ctx.conversation_id,
+                    "runId": &hook.ctx.run_id,
+                    "messageId": &message_id,
+                    "modelId": &hook.ctx.model_id,
+                    "sequence": sequence,
+                }),
+            );
+            upsert_trace_node(
+                &hook.app,
+                &hook.state,
+                new_trace_node(
+                    node_id,
+                    Some(trace_run_id(&hook.ctx.run_id)),
+                    hook.ctx.conversation_id.clone(),
+                    Some(hook.ctx.run_id.clone()),
+                    Some(message_id),
+                    Some(hook.ctx.model_id.clone()),
+                    "model",
+                    format!("{} #{}", hook.ctx.model_id, sequence),
+                    "running",
+                    Some(json!({
+                        "prompt": prompt_preview,
+                        "historyLength": history_length,
+                    })),
+                    None,
+                    None,
+                    Some(json!({
+                        "providerId": &hook.ctx.provider_id,
+                        "modelId": &hook.ctx.model_id,
+                        "modelCallSequence": sequence,
+                        "quickPanelMcpEnabled": hook.ctx.option_confirmation_enabled,
+                        "orchestrationIntent": format!("{:?}", hook.ctx.orchestration_intent),
+                        "recoveringFromMaxTurns": hook.ctx.recovering_from_max_turns,
+                    })),
+                    started_at,
+                    None,
+                ),
+            )
+            .await;
+            HookAction::cont()
+        }
     }
 
     fn on_text_delta(
@@ -6495,6 +8670,19 @@ where
         let internal_call_id = internal_call_id.to_string();
         let args = args.to_string();
         async move {
+            finish_current_model_trace_node(
+                &hook.app,
+                &hook.state,
+                &hook.ctx,
+                &hook.hook_state,
+                "done",
+                Some(json!({
+                    "stoppedForToolCall": true,
+                    "toolName": &tool_name,
+                })),
+                None,
+            )
+            .await;
             let needs_followup = {
                 let state = hook.hook_state.lock().await;
                 state.needs_followup_message
@@ -6792,6 +8980,27 @@ where
     ) -> impl Future<Output = HookAction> + Send {
         async { HookAction::cont() }
     }
+
+    fn on_stream_completion_response_finish(
+        &self,
+        _prompt: &RigMessage,
+        _response: &<M as CompletionModel>::StreamingResponse,
+    ) -> impl Future<Output = HookAction> + Send {
+        let hook = self.clone();
+        async move {
+            finish_current_model_trace_node(
+                &hook.app,
+                &hook.state,
+                &hook.ctx,
+                &hook.hook_state,
+                "done",
+                Some(json!({ "streamFinished": true })),
+                None,
+            )
+            .await;
+            HookAction::cont()
+        }
+    }
 }
 
 async fn persist_tool_call_update(
@@ -6840,14 +9049,16 @@ async fn persist_tool_call_update(
             delta: None,
             message: None,
             run: None,
-            tool_call: Some(next_tool_call),
+            tool_call: Some(next_tool_call.clone()),
             task_list: None,
             subagent_run: None,
             document_activity: None,
             approval: None,
-        option_confirmation: None,
+            option_confirmation: None,
+            trace_node: None,
         },
     );
+    upsert_tool_trace_node(app, state, &next_tool_call).await;
     Ok(())
 }
 
@@ -6919,9 +9130,10 @@ async fn mark_assistant_turn_done(
                 tool_call: None,
                 task_list: None,
                 subagent_run: None,
-            document_activity: None,
+                document_activity: None,
                 approval: None,
-            option_confirmation: None,
+                option_confirmation: None,
+                trace_node: None,
             },
         );
     }
@@ -7015,9 +9227,10 @@ async fn create_assistant_followup_message(
                 tool_call: None,
                 task_list: None,
                 subagent_run: None,
-            document_activity: None,
+                document_activity: None,
                 approval: None,
-            option_confirmation: None,
+                option_confirmation: None,
+                trace_node: None,
             },
         );
     }
@@ -7037,7 +9250,8 @@ async fn create_assistant_followup_message(
             subagent_run: None,
             document_activity: None,
             approval: None,
-        option_confirmation: None,
+            option_confirmation: None,
+            trace_node: None,
         },
     );
     Ok(())
@@ -7087,6 +9301,7 @@ async fn mark_message_turn_boundary(
             document_activity: None,
             approval: None,
             option_confirmation: None,
+            trace_node: None,
         },
     );
     Ok(())
@@ -7136,6 +9351,7 @@ async fn mark_message_tool_intro(
             document_activity: None,
             approval: None,
             option_confirmation: None,
+            trace_node: None,
         },
     );
     Ok(())
@@ -7195,9 +9411,10 @@ async fn wait_for_tool_approval(
                     tool_call: None,
                     task_list: None,
                     subagent_run: None,
-            document_activity: None,
+                    document_activity: None,
                     approval: None,
-                option_confirmation: None,
+                    option_confirmation: None,
+                    trace_node: None,
                 },
             );
         }
@@ -7233,7 +9450,8 @@ async fn wait_for_tool_approval(
             subagent_run: None,
             document_activity: None,
             approval: Some(approval),
-        option_confirmation: None,
+            option_confirmation: None,
+            trace_node: None,
         },
     );
 
@@ -7274,9 +9492,10 @@ async fn wait_for_tool_approval(
                 tool_call: Some(tool_call.clone()),
                 task_list: None,
                 subagent_run: None,
-            document_activity: None,
+                document_activity: None,
                 approval: None,
-            option_confirmation: None,
+                option_confirmation: None,
+                trace_node: None,
             },
         );
         return Ok(false);
@@ -7315,7 +9534,8 @@ async fn wait_for_tool_approval(
             subagent_run: None,
             document_activity: None,
             approval: None,
-        option_confirmation: None,
+            option_confirmation: None,
+            trace_node: None,
         },
     );
     Ok(approved)
@@ -7339,6 +9559,7 @@ async fn stream_rig_openai_compatible(
     max_tokens: Option<u32>,
     agent_tool_access: String,
     prompt: String,
+    recovering_from_max_turns: bool,
 ) -> Result<(), String> {
     if !is_openai_compatible_provider(&provider) {
         return Err(format!(
@@ -7353,6 +9574,7 @@ async fn stream_rig_openai_compatible(
         .build()
         .map_err(|error| format!("Failed to initialize Rig OpenAI-compatible client: {error}"))?;
 
+    let orchestration_intent = infer_orchestration_intent(&prompt, quick_panel_mcp_enabled);
     let snapshot = RunContextSnapshot {
         run_id: run_id.clone(),
         conversation_id: conversation_id.clone(),
@@ -7361,6 +9583,8 @@ async fn stream_rig_openai_compatible(
         conversation_title,
         agent_tool_access,
         option_confirmation_enabled: quick_panel_mcp_enabled.is_none(),
+        orchestration_intent,
+        recovering_from_max_turns,
     };
     let tool_server_handle = ToolServer::new().run();
     let mut mcp_tools = collect_enabled_mcp_tools(&state, quick_panel_mcp_enabled).await;
@@ -7396,6 +9620,7 @@ async fn stream_rig_openai_compatible(
             "requestedTemperature": temperature,
             "effectiveTemperature": effective_temperature,
             "disableThinking": disable_thinking,
+            "orchestrationIntent": format!("{:?}", snapshot.orchestration_intent),
             "promptLen": prompt.len(),
             "promptPreview": preview(&prompt, 500),
         }),
@@ -7453,10 +9678,15 @@ async fn stream_rig_openai_compatible(
                     ctx: snapshot.clone(),
                     message_id: message_id.clone(),
                     hook_state: Some(hook_state.clone()),
+                    source: "main".into(),
+                    subagent_run_id: None,
+                    subagent_name: None,
                     kind,
                 })
                 .await
-                .map_err(|error| format!("Failed to register document library tool with Rig: {error}"))?;
+                .map_err(|error| {
+                    format!("Failed to register document library tool with Rig: {error}")
+                })?;
         }
     }
     if access == "all" {
@@ -7473,26 +9703,34 @@ async fn stream_rig_openai_compatible(
                     ctx: snapshot.clone(),
                     message_id: message_id.clone(),
                     hook_state: Some(hook_state.clone()),
+                    source: "main".into(),
+                    subagent_run_id: None,
+                    subagent_name: None,
                     kind,
                 })
                 .await
-                .map_err(|error| format!("Failed to register document library tool with Rig: {error}"))?;
+                .map_err(|error| {
+                    format!("Failed to register document library tool with Rig: {error}")
+                })?;
         }
     }
-    tool_server_handle
-        .add_tool(SubagentRigTool {
-            app: app.clone(),
-            state: state.clone(),
-            ctx: snapshot.clone(),
-            provider: provider.clone(),
-            api_key: api_key.clone(),
-            system_prompt: system_prompt.clone(),
-            temperature: effective_temperature,
-            max_tokens,
-            option_confirmation_enabled: snapshot.option_confirmation_enabled,
-        })
-        .await
-        .map_err(|error| format!("Failed to register subagent tool with Rig: {error}"))?;
+    if access == "all" {
+        tool_server_handle
+            .add_tool(SubagentRigTool {
+                app: app.clone(),
+                state: state.clone(),
+                ctx: snapshot.clone(),
+                provider: provider.clone(),
+                api_key: api_key.clone(),
+                system_prompt: system_prompt.clone(),
+                temperature: effective_temperature,
+                max_tokens,
+                option_confirmation_enabled: snapshot.option_confirmation_enabled,
+            })
+            .await
+            .map_err(|error| format!("Failed to register subagent tool with Rig: {error}"))?;
+    }
+    let mcp_tool_count = mcp_tools.len();
     let hook = RigRunHook {
         app: app.clone(),
         state: state.clone(),
@@ -7501,11 +9739,26 @@ async fn stream_rig_openai_compatible(
         tools: mcp_tools,
     };
 
+    let prompt_mode = if quick_panel_mcp_enabled.is_some() {
+        PromptMode::Quick
+    } else {
+        PromptMode::Main
+    };
+    let prompt_context = build_prompt_context(
+        prompt_mode,
+        &snapshot.agent_tool_access,
+        mcp_tool_count,
+        snapshot.option_confirmation_enabled,
+        snapshot.orchestration_intent,
+        snapshot.recovering_from_max_turns,
+    );
+    let preamble = build_system_prompt(system_prompt, &prompt_context);
+    let max_turns = max_turns_for_intent(snapshot.orchestration_intent);
     let mut builder = client
         .agent(model_id.clone())
-        .preamble(&tool_use_system_prompt(system_prompt))
+        .preamble(&preamble)
         .temperature(effective_temperature as f64)
-        .default_max_turns(20);
+        .default_max_turns(max_turns);
     if let Some(max_tokens) = max_tokens {
         builder = builder.max_tokens(max_tokens as u64);
     }
@@ -7549,7 +9802,7 @@ async fn stream_rig_openai_compatible(
             "requestedTemperature": temperature,
             "effectiveTemperature": effective_temperature,
             "disableThinking": disable_thinking,
-            "maxTurns": 20,
+            "maxTurns": max_turns,
         }),
     );
 
@@ -7558,6 +9811,90 @@ async fn stream_rig_openai_compatible(
     let mut next_prompt = prompt;
     let mut auto_continue_count = 0_u8;
     loop {
+        let (
+            model_trace_node_id,
+            model_trace_sequence,
+            model_trace_started_at,
+            model_trace_message_id,
+        ) = {
+            let mut state = hook_state.lock().await;
+            if let (Some(node_id), Some(started_at)) = (
+                state.current_model_trace_node_id.clone(),
+                state.current_model_started_at.clone(),
+            ) {
+                (
+                    node_id,
+                    state.model_call_sequence,
+                    started_at,
+                    state.current_assistant_message_id.clone(),
+                )
+            } else {
+                state.model_call_sequence = state.model_call_sequence.saturating_add(1);
+                let sequence = state.model_call_sequence;
+                let node_id = trace_model_call_id(&snapshot.run_id, sequence);
+                let started_at = now();
+                state.current_model_trace_node_id = Some(node_id.clone());
+                state.current_model_started_at = Some(started_at.clone());
+                (
+                    node_id,
+                    sequence,
+                    started_at,
+                    state.current_assistant_message_id.clone(),
+                )
+            }
+        };
+        write_app_debug_log(
+            &app,
+            "trace_node.model.opening",
+            json!({
+                "id": &model_trace_node_id,
+                "parentId": trace_run_id(&snapshot.run_id),
+                "conversationId": &snapshot.conversation_id,
+                "runId": &snapshot.run_id,
+                "messageId": &model_trace_message_id,
+                "modelId": &model_id,
+                "sequence": model_trace_sequence,
+                "autoContinueCount": auto_continue_count,
+            }),
+        );
+        upsert_trace_node(
+            &app,
+            &state,
+            new_trace_node(
+                model_trace_node_id,
+                Some(trace_run_id(&snapshot.run_id)),
+                snapshot.conversation_id.clone(),
+                Some(snapshot.run_id.clone()),
+                Some(model_trace_message_id),
+                Some(model_id.clone()),
+                "model",
+                format!("{} #{}", model_id, model_trace_sequence),
+                "running",
+                Some(json!({
+                    "prompt": preview(&next_prompt, 4_000),
+                    "historyLength": rig_history.len(),
+                    "maxTurns": max_turns,
+                    "maxTokens": max_tokens,
+                    "temperature": effective_temperature,
+                    "autoContinueCount": auto_continue_count,
+                })),
+                None,
+                None,
+                Some(json!({
+                    "providerId": &provider.id,
+                    "providerLabel": &provider.label,
+                    "modelId": &model_id,
+                    "modelCallSequence": model_trace_sequence,
+                    "quickPanelMcpEnabled": quick_panel_mcp_enabled,
+                    "orchestrationIntent": format!("{:?}", snapshot.orchestration_intent),
+                    "recoveringFromMaxTurns": snapshot.recovering_from_max_turns,
+                    "mcpToolCount": mcp_tool_count,
+                })),
+                model_trace_started_at,
+                None,
+            ),
+        )
+        .await;
         write_app_debug_log(
             &app,
             "model.stream.opened",
@@ -7573,7 +9910,7 @@ async fn stream_rig_openai_compatible(
         );
         let mut stream = agent
             .stream_chat(RigMessage::user(next_prompt.clone()), rig_history.clone())
-            .multi_turn(20)
+            .multi_turn(max_turns)
             .await;
         let mut cycle_output_tokens = 0_u64;
         let mut cycle_response_text = String::new();
@@ -7607,6 +9944,16 @@ async fn stream_rig_openai_compatible(
                 Ok(_) => {}
                 Err(error) => {
                     let error = format!("Rig agent stream failed: {error}");
+                    finish_current_model_trace_node(
+                        &app,
+                        &state,
+                        &snapshot,
+                        &hook_state,
+                        "error",
+                        None,
+                        Some(error.clone()),
+                    )
+                    .await;
                     write_app_debug_log(
                         &app,
                         "model.stream.error",
@@ -7640,7 +9987,9 @@ async fn stream_rig_openai_compatible(
                 }
             }
         }
-        if should_auto_continue_for_output_limit(cycle_output_tokens, max_tokens) && auto_continue_count < 3 {
+        if should_auto_continue_for_output_limit(cycle_output_tokens, max_tokens)
+            && auto_continue_count < 3
+        {
             let ctx = run_context_from_snapshot(&snapshot, final_message_id.clone());
             mark_assistant_turn_done(&app, &state, &ctx).await?;
             mark_message_turn_boundary(&app, &state, &ctx).await?;
@@ -7771,7 +10120,8 @@ async fn emit_delta(
             subagent_run: None,
             document_activity: None,
             approval: None,
-        option_confirmation: None,
+            option_confirmation: None,
+            trace_node: None,
         },
     );
     Ok(())
@@ -7881,20 +10231,22 @@ async fn mark_stream_done(
                 tool_call: None,
                 task_list: None,
                 subagent_run: None,
-            document_activity: None,
+                document_activity: None,
                 approval: None,
-            option_confirmation: None,
+                option_confirmation: None,
+                trace_node: None,
             },
         );
     }
     if let Some(run) = updated_run {
+        let run_for_trace = run.clone();
         emit_run_event(
             &app,
             AppRunEvent {
                 event_type: "run.finished".into(),
                 conversation_id,
                 run_id,
-                message_id: Some(message_id),
+                message_id: Some(message_id.clone()),
                 tool_call_id: None,
                 delta: None,
                 message: None,
@@ -7902,11 +10254,20 @@ async fn mark_stream_done(
                 tool_call: None,
                 task_list: None,
                 subagent_run: None,
-            document_activity: None,
+                document_activity: None,
                 approval: None,
-            option_confirmation: None,
+                option_confirmation: None,
+                trace_node: None,
             },
         );
+        upsert_run_trace_node(
+            &app,
+            &state,
+            &run_for_trace,
+            None,
+            Some(json!({ "messageId": message_id, "tokenUsage": token_usage })),
+        )
+        .await;
     }
 }
 
@@ -7923,6 +10284,7 @@ async fn mark_stream_error(
     let mut should_return = false;
     let mut target_message_id = message_id.clone();
     let visible_error = visible_run_error(&error);
+    let mut trace_error_metadata = None;
     let error_log;
     {
         let mut state = state.lock().await;
@@ -7958,6 +10320,21 @@ async fn mark_stream_error(
                 .get(&run_id)
                 .and_then(|run| run.current_assistant_message_id.clone())
                 .unwrap_or_else(|| message_id.clone());
+            let conversation = state
+                .conversations
+                .iter()
+                .find(|item| item.id == conversation_id);
+            let provider = conversation.and_then(|conversation| {
+                state
+                    .providers
+                    .iter()
+                    .find(|provider| provider.id == conversation.provider_id)
+            });
+            trace_error_metadata = Some(model_service_error_diagnostics(
+                &error,
+                provider,
+                conversation.map(|conversation| conversation.model_id.as_str()),
+            ));
             if let Some(messages) = state.messages.get_mut(&conversation_id) {
                 if let Some(message) = messages
                     .iter_mut()
@@ -8023,17 +10400,19 @@ async fn mark_stream_error(
             subagent_run: None,
             document_activity: None,
             approval: None,
-        option_confirmation: None,
+            option_confirmation: None,
+            trace_node: None,
         },
     );
     if let Some(run) = updated_run {
+        let run_for_trace = run.clone();
         emit_run_event(
             &app,
             AppRunEvent {
                 event_type: "run.finished".into(),
-                conversation_id,
-                run_id,
-                message_id: Some(target_message_id),
+                conversation_id: conversation_id.clone(),
+                run_id: run_id.clone(),
+                message_id: Some(target_message_id.clone()),
                 tool_call_id: None,
                 delta: None,
                 message: None,
@@ -8041,11 +10420,35 @@ async fn mark_stream_error(
                 tool_call: None,
                 task_list: None,
                 subagent_run: None,
-            document_activity: None,
+                document_activity: None,
                 approval: None,
-            option_confirmation: None,
+                option_confirmation: None,
+                trace_node: None,
             },
         );
+        upsert_trace_node(
+            &app,
+            &state,
+            new_trace_node(
+                trace_model_id(&run_id),
+                Some(trace_run_id(&run_id)),
+                conversation_id.clone(),
+                Some(run_id.clone()),
+                Some(target_message_id.clone()),
+                None,
+                "model",
+                "Model".into(),
+                "error",
+                None,
+                None,
+                Some(error.clone()),
+                trace_error_metadata,
+                run_for_trace.created_at.clone(),
+                Some(run_for_trace.updated_at.clone()),
+            ),
+        )
+        .await;
+        upsert_run_trace_node(&app, &state, &run_for_trace, None, None).await;
     }
 }
 
@@ -8263,15 +10666,12 @@ async fn option_confirmation_respond(
         .find(|item| item.confirmation_id == payload.confirmation_id)
         .cloned()
         .ok_or_else(|| "Option confirmation request not found or already resolved".to_string())?;
-    let selected_option = payload
-        .selected_option_id
-        .as_ref()
-        .and_then(|selected_id| {
-            confirmation
-                .options
-                .iter()
-                .find(|option| &option.id == selected_id)
-        });
+    let selected_option = payload.selected_option_id.as_ref().and_then(|selected_id| {
+        confirmation
+            .options
+            .iter()
+            .find(|option| &option.id == selected_id)
+    });
     let custom_value = payload
         .custom_value
         .map(|value| value.trim().to_string())
@@ -8405,6 +10805,7 @@ pub fn run() {
                     conversations = load_conversations_db(&db_path)?;
                 }
                 mark_interrupted_runs_db(&db_path)?;
+                cancel_unresolved_option_confirmations_db(&db_path)?;
                 state.conversations = conversations;
                 state.messages.clear();
                 state.runs.clear();
@@ -8412,6 +10813,7 @@ pub fn run() {
                 state.task_lists_by_conversation_id.clear();
                 state.subagent_runs_by_conversation_id.clear();
                 state.document_activities_by_conversation_id.clear();
+                state.trace_nodes_by_conversation_id.clear();
                 let conversation_ids = state
                     .conversations
                     .iter()
@@ -8422,7 +10824,11 @@ pub fn run() {
                     let runs = load_runs_db(&db_path, &conversation_id)?;
                     let tool_calls = load_tool_calls_db(&db_path, &conversation_id)?;
                     let subagent_runs = load_subagent_runs_db(&db_path, &conversation_id)?;
-                    let document_activities = list_document_activities_db(&db_path, &conversation_id)?;
+                    let document_activities =
+                        list_document_activities_db(&db_path, &conversation_id)?;
+                    let option_confirmations =
+                        list_option_confirmations_db(&db_path, &conversation_id)?;
+                    let trace_nodes = list_trace_nodes_db(&db_path, &conversation_id)?;
                     let task_list = get_task_list_db(&db_path, &conversation_id)?;
                     state.messages.insert(conversation_id.clone(), messages);
                     state.tool_calls.insert(conversation_id.clone(), tool_calls);
@@ -8432,6 +10838,16 @@ pub fn run() {
                     state
                         .document_activities_by_conversation_id
                         .insert(conversation_id.clone(), document_activities);
+                    state
+                        .trace_nodes_by_conversation_id
+                        .insert(conversation_id.clone(), trace_nodes);
+                    state.option_confirmations_by_conversation_id.insert(
+                        conversation_id.clone(),
+                        option_confirmations
+                            .into_iter()
+                            .filter(|item| item.resolved_at.is_none())
+                            .collect(),
+                    );
                     if let Some(task_list) = task_list {
                         state
                             .task_lists_by_conversation_id
@@ -8575,6 +10991,8 @@ pub fn run() {
             document_import,
             document_delete,
             document_activity_list,
+            trace_node_list,
+            trace_node_search,
             chat_run_start,
             chat_run_cancel,
             chat_stream_start,
